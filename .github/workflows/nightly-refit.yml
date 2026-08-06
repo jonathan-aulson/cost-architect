@@ -1,0 +1,82 @@
+name: Nightly archetype refit
+
+# 07:00 UTC == 02:00 America/Chicago (CST) / 03:00 during CDT. Adjust the
+# cron expression if the DST offset ever needs to be pinned exactly.
+on:
+  schedule:
+    - cron: "0 7 * * *"
+  workflow_dispatch: {}
+
+permissions:
+  contents: write
+
+jobs:
+  refit:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Run nightly refit
+        run: python refit/refit.py
+
+      - name: Detect changed archetype files
+        id: detect
+        run: |
+          if [ -n "$(git status --porcelain -- archetypes/)" ]; then
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+            # One path per line, relative to this working-directory, for the
+            # ingestion step below.
+            git status --porcelain -- archetypes/ | awk '{print $2}' > /tmp/changed_archetypes.txt
+          else
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Commit regenerated archetypes
+        if: steps.detect.outputs.changed == 'true'
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git add archetypes/
+          git commit -m "nightly refit $(date -u +%Y-%m-%d)"
+          git push
+
+      # --------------------------------------------------------------------
+      # Requires two repository secrets:
+      #   ACCELERATOR_DP_URL     - the Accelerator Data Product ingestion
+      #                            endpoint base URL (e.g. https://accelerator-dp.example.com/api/archetypes)
+      #   ACCELERATOR_DP_API_KEY - a bearer token/API key authorized to POST to it
+      #
+      # To add them: repo Settings -> Secrets and variables -> Actions ->
+      # "New repository secret", then create ACCELERATOR_DP_URL and
+      # ACCELERATOR_DP_API_KEY with the values above. (Org- or
+      # environment-scoped secrets work too, as long as this workflow/job can
+      # read them.)
+      # --------------------------------------------------------------------
+      - name: Push changed archetypes to Accelerator Data Product
+        if: steps.detect.outputs.changed == 'true'
+        env:
+          ACCELERATOR_DP_URL: ${{ secrets.ACCELERATOR_DP_URL }}
+          ACCELERATOR_DP_API_KEY: ${{ secrets.ACCELERATOR_DP_API_KEY }}
+        run: |
+          while IFS= read -r file; do
+            echo "Publishing $file to Accelerator Data Product..."
+            # TODO: paste the exact Accelerator Data Product ingestion
+            # endpoint path below (e.g. "$ACCELERATOR_DP_URL/archetypes" or
+            # "$ACCELERATOR_DP_URL/v1/ingest") and adjust the content-type /
+            # payload shape to whatever that API expects.
+            curl --fail --silent --show-error \
+              --request POST \
+              --header "Authorization: Bearer ${ACCELERATOR_DP_API_KEY}" \
+              --header "Content-Type: application/yaml" \
+              --data-binary "@${file}" \
+              "${ACCELERATOR_DP_URL}"
+          done < /tmp/changed_archetypes.txt
