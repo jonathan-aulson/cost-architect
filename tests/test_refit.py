@@ -1,0 +1,380 @@
+"""Tests for refit.refit: telemetry loading, per-run feature derivation,
+distribution fitting, the sample-size floor, KS-based drift detection, and
+the --dry-run flag. All synthetic telemetry is generated in-test so nothing
+here touches the real telemetry/ or archetypes/ directories.
+"""
+
+import math
+
+import numpy as np
+import pandas as pd
+import pytest
+import yaml
+
+from refit.refit import (
+    DEFAULT_SEED_FITTED,
+    SAMPLE_SIZE_FLOOR,
+    derive_run_features,
+    load_telemetry,
+    run_refit,
+)
+
+BASE_COLUMNS = [
+    "run_id",
+    "parent_run_id",
+    "archetype",
+    "model_id",
+    "turn_index",
+    "retry_of",
+    "input_uncached",
+    "cache_write",
+    "cache_read",
+    "output",
+    "reasoning",
+    "tool_calls_count",
+    "timestamp",
+]
+
+
+def _build_run_rows(
+    run_id,
+    archetype,
+    model_id,
+    timestamp,
+    turns,
+    first_input,
+    per_turn_output,
+    tool_result,
+    cache_hit_rate,
+    n_retries=0,
+):
+    """Build call-level telemetry rows for one run with deterministic,
+    reconstructible features:
+
+    - turns_per_run == turns
+    - first_turn_input == first_input
+    - output_per_turn == per_turn_output (constant across turns)
+    - tool_result_size == tool_result (constant marginal growth per turn)
+    - cache_hit_rate == cache_hit_rate (same split fraction every turn)
+    - retry_rate == n_retries / turns
+    """
+    rows = []
+    current_input = first_input
+    for t in range(turns):
+        cache_read = cache_hit_rate * current_input
+        remainder = current_input - cache_read
+        cache_write = remainder / 2.0
+        input_uncached = remainder / 2.0
+        rows.append(
+            {
+                "run_id": run_id,
+                "parent_run_id": None,
+                "archetype": archetype,
+                "model_id": model_id,
+                "turn_index": t,
+                "retry_of": None,
+                "input_uncached": input_uncached,
+                "cache_write": cache_write,
+                "cache_read": cache_read,
+                "output": per_turn_output,
+                "reasoning": 0.0,
+                "tool_calls_count": 1,
+                "timestamp": timestamp,
+            }
+        )
+        current_input = current_input + per_turn_output + tool_result
+
+    for i in range(n_retries):
+        rows.append(
+            {
+                "run_id": run_id,
+                "parent_run_id": None,
+                "archetype": archetype,
+                "model_id": model_id,
+                "turn_index": i % turns,
+                "retry_of": i % turns,
+                "input_uncached": 10.0,
+                "cache_write": 0.0,
+                "cache_read": 0.0,
+                "output": 10.0,
+                "reasoning": 0.0,
+                "tool_calls_count": 1,
+                "timestamp": timestamp,
+            }
+        )
+    return rows
+
+
+def test_derive_run_features_matches_construction():
+    """A hand-built 3-turn run with 1 retry should yield exactly the
+    features it was constructed from."""
+    now = pd.Timestamp("2026-01-01T00:00:00Z")
+    rows = _build_run_rows(
+        run_id="run-1",
+        archetype="demo",
+        model_id="model-x",
+        timestamp=now,
+        turns=3,
+        first_input=1000.0,
+        per_turn_output=200.0,
+        tool_result=150.0,
+        cache_hit_rate=0.4,
+        n_retries=1,
+    )
+    df = pd.DataFrame(rows)
+    features = derive_run_features(df)
+
+    assert len(features) == 1
+    row = features.iloc[0]
+    assert row["turns_per_run"] == 3
+    assert row["first_turn_input"] == pytest.approx(1000.0)
+    assert row["output_per_turn"] == pytest.approx(200.0)
+    assert row["cache_hit_rate"] == pytest.approx(0.4, abs=1e-6)
+    assert row["retry_rate"] == pytest.approx(1 / 3, abs=1e-6)
+    assert row["tool_result_size"] == pytest.approx(150.0, abs=1e-6)
+
+
+def test_load_telemetry_concatenates_all_csvs(tmp_path):
+    telemetry_dir = tmp_path / "telemetry"
+    telemetry_dir.mkdir()
+    now = pd.Timestamp("2026-01-01T00:00:00Z")
+
+    rows_a = _build_run_rows("run-a", "demo", "model-x", now, 2, 500.0, 100.0, 50.0, 0.3)
+    rows_b = _build_run_rows("run-b", "demo", "model-x", now, 2, 600.0, 110.0, 60.0, 0.3)
+    pd.DataFrame(rows_a)[BASE_COLUMNS].to_csv(telemetry_dir / "batch1.csv", index=False)
+    pd.DataFrame(rows_b)[BASE_COLUMNS].to_csv(telemetry_dir / "batch2.csv", index=False)
+
+    df = load_telemetry(str(telemetry_dir))
+    assert set(df["run_id"]) == {"run-a", "run-b"}
+    assert len(df) == 4  # 2 turns each, no retries
+
+
+def _write_runs_csv(telemetry_dir, filename, archetype, model_id, rng, now, count, days_ago=0.0):
+    rows = []
+    for i in range(count):
+        # Real variance in turn count (not a fixed value) so a negbinom fit
+        # against these samples is statistically meaningful. A higher mean
+        # turn count also gives retry_rate/tool_result_size features finer
+        # granularity, avoiding zero-inflated ties that would otherwise make
+        # a smooth Beta/lognormal KS comparison unstable at n=20.
+        turns = int(rng.negative_binomial(n=20, p=0.5)) + 5
+        first_input = float(rng.lognormal(mean=8.5, sigma=0.4))
+        output = float(rng.lognormal(mean=6.0, sigma=0.3))
+        tool_result = float(rng.lognormal(mean=6.5, sigma=0.35))
+        cache_hit_rate = float(np.clip(rng.beta(5, 3), 0.0, 1.0))
+        retry_prob = float(np.clip(rng.beta(3, 17), 0.0, 1.0))
+        n_retries = int(rng.binomial(turns, retry_prob))
+        timestamp = now - pd.Timedelta(days=days_ago)
+        rows.extend(
+            _build_run_rows(
+                run_id=f"{filename}-{i}",
+                archetype=archetype,
+                model_id=model_id,
+                timestamp=timestamp,
+                turns=turns,
+                first_input=first_input,
+                per_turn_output=output,
+                tool_result=tool_result,
+                cache_hit_rate=cache_hit_rate,
+                n_retries=n_retries,
+            )
+        )
+    pd.DataFrame(rows)[BASE_COLUMNS].to_csv(telemetry_dir / filename, index=False)
+
+
+def test_sample_below_floor_is_seeded_and_keeps_existing_params(tmp_path):
+    telemetry_dir = tmp_path / "telemetry"
+    archetypes_dir = tmp_path / "archetypes"
+    telemetry_dir.mkdir()
+    archetypes_dir.mkdir()
+    now = pd.Timestamp("2026-01-01T00:00:00Z")
+    rng = np.random.default_rng(1)
+
+    assert SAMPLE_SIZE_FLOOR == 30
+    _write_runs_csv(telemetry_dir, "small.csv", "sparse_archetype", "model-x", rng, now, count=10)
+
+    existing_fitted = {
+        "turns_per_run": {"dist": "negbinom", "r": 99, "p": 0.99},
+        "first_turn_input": {"dist": "lognormal", "mu": 1.23, "sigma": 0.45},
+        "output_per_turn": {"dist": "lognormal", "mu": 1.0, "sigma": 0.2},
+        "cache_hit_rate": {"dist": "beta", "a": 1.0, "b": 1.0},
+        "retry_rate": {"dist": "beta", "a": 1.0, "b": 1.0},
+        "tool_result_size": {"dist": "lognormal", "mu": 1.0, "sigma": 0.2},
+    }
+    existing_path = archetypes_dir / "sparse_archetype.yaml"
+    with open(existing_path, "w") as f:
+        yaml.safe_dump(
+            {
+                "archetype": "sparse_archetype",
+                "scope_tags": ["model-x"],
+                "sample_size": 999,
+                "provenance": "calibrated",
+                "fitted": existing_fitted,
+                "last_refit": "2020-01-01T00:00:00+00:00",
+                "drift": False,
+            },
+            f,
+        )
+
+    records = run_refit(str(telemetry_dir), str(archetypes_dir), dry_run=False, now=now)
+
+    record = records["sparse_archetype"]
+    assert record["provenance"] == "seeded"
+    assert record["sample_size"] == 10
+    assert record["fitted"] == existing_fitted
+
+    with open(existing_path) as f:
+        written = yaml.safe_load(f)
+    assert written["provenance"] == "seeded"
+    assert written["fitted"] == existing_fitted
+
+
+def test_sample_below_floor_without_existing_file_uses_default_seed(tmp_path):
+    telemetry_dir = tmp_path / "telemetry"
+    archetypes_dir = tmp_path / "archetypes"
+    telemetry_dir.mkdir()
+    archetypes_dir.mkdir()
+    now = pd.Timestamp("2026-01-01T00:00:00Z")
+    rng = np.random.default_rng(2)
+
+    _write_runs_csv(telemetry_dir, "small.csv", "brand_new_archetype", "model-x", rng, now, count=5)
+
+    records = run_refit(str(telemetry_dir), str(archetypes_dir), dry_run=False, now=now)
+
+    record = records["brand_new_archetype"]
+    assert record["provenance"] == "seeded"
+    assert record["sample_size"] == 5
+    assert record["fitted"] == DEFAULT_SEED_FITTED
+
+
+def test_sample_at_or_above_floor_is_calibrated_with_reasonable_fits(tmp_path):
+    telemetry_dir = tmp_path / "telemetry"
+    archetypes_dir = tmp_path / "archetypes"
+    telemetry_dir.mkdir()
+    archetypes_dir.mkdir()
+    now = pd.Timestamp("2026-01-01T00:00:00Z")
+    rng = np.random.default_rng(3)
+
+    _write_runs_csv(telemetry_dir, "large.csv", "busy_archetype", "model-x", rng, now, count=60)
+
+    records = run_refit(str(telemetry_dir), str(archetypes_dir), dry_run=False, now=now)
+
+    record = records["busy_archetype"]
+    assert record["provenance"] == "calibrated"
+    assert record["sample_size"] == 60
+
+    fitted = record["fitted"]
+
+    true_first_input_mean = math.exp(8.5 + 0.4**2 / 2)
+    fitted_first_input_mean = math.exp(fitted["first_turn_input"]["mu"] + fitted["first_turn_input"]["sigma"] ** 2 / 2)
+    assert fitted_first_input_mean == pytest.approx(true_first_input_mean, rel=0.35)
+
+    true_cache_hit_mean = 5 / (5 + 3)
+    fitted_cache_hit_mean = fitted["cache_hit_rate"]["a"] / (fitted["cache_hit_rate"]["a"] + fitted["cache_hit_rate"]["b"])
+    assert fitted_cache_hit_mean == pytest.approx(true_cache_hit_mean, rel=0.35)
+
+    true_turns_mean = 20 * (1 - 0.5) / 0.5 + 5  # negative_binomial(n=20, p=0.5) + 5 floor
+    fitted_turns_mean = fitted["turns_per_run"]["r"] * (1 - fitted["turns_per_run"]["p"]) / fitted["turns_per_run"]["p"]
+    assert fitted_turns_mean == pytest.approx(true_turns_mean, rel=0.35)
+
+    # Written YAML file matches the returned record and parses back cleanly.
+    with open(archetypes_dir / "busy_archetype.yaml") as f:
+        written = yaml.safe_load(f)
+    assert written["archetype"] == "busy_archetype"
+    assert written["provenance"] == "calibrated"
+    assert written["scope_tags"] == ["model-x"]
+
+
+def test_recency_window_excludes_runs_older_than_90_days(tmp_path):
+    telemetry_dir = tmp_path / "telemetry"
+    archetypes_dir = tmp_path / "archetypes"
+    telemetry_dir.mkdir()
+    archetypes_dir.mkdir()
+    now = pd.Timestamp("2026-01-01T00:00:00Z")
+    rng = np.random.default_rng(4)
+
+    _write_runs_csv(telemetry_dir, "recent.csv", "windowed_archetype", "model-x", rng, now, count=35, days_ago=10)
+    _write_runs_csv(telemetry_dir, "old.csv", "windowed_archetype", "model-x", rng, now, count=50, days_ago=200)
+
+    records = run_refit(str(telemetry_dir), str(archetypes_dir), dry_run=False, now=now)
+
+    record = records["windowed_archetype"]
+    # Only the 35 recent runs should count; the 50 stale runs are excluded.
+    assert record["sample_size"] == 35
+    assert record["provenance"] == "calibrated"
+
+
+def test_drift_flagged_when_recent_window_diverges(tmp_path):
+    telemetry_dir = tmp_path / "telemetry"
+    archetypes_dir = tmp_path / "archetypes"
+    telemetry_dir.mkdir()
+    archetypes_dir.mkdir()
+    now = pd.Timestamp("2026-01-01T00:00:00Z")
+    rng = np.random.default_rng(5)
+
+    # 60 stable historical runs (60-90 days old, inside the 90-day window but
+    # outside the 30-day drift-check window).
+    _write_runs_csv(telemetry_dir, "history.csv", "drifting_archetype", "model-x", rng, now, count=60, days_ago=70)
+    # 20 very recent runs with a wildly different (10x larger) magnitude.
+    recent_rows = []
+    for i in range(20):
+        recent_rows.extend(
+            _build_run_rows(
+                run_id=f"recent-{i}",
+                archetype="drifting_archetype",
+                model_id="model-x",
+                timestamp=now - pd.Timedelta(days=2),
+                turns=8,
+                first_input=float(rng.lognormal(mean=8.5 + math.log(10), sigma=0.4)),
+                per_turn_output=float(rng.lognormal(mean=6.0, sigma=0.3)),
+                tool_result=float(rng.lognormal(mean=6.5, sigma=0.35)),
+                cache_hit_rate=float(np.clip(rng.beta(5, 3), 0.0, 1.0)),
+                n_retries=0,
+            )
+        )
+    pd.DataFrame(recent_rows)[BASE_COLUMNS].to_csv(telemetry_dir / "recent.csv", index=False)
+
+    records = run_refit(str(telemetry_dir), str(archetypes_dir), dry_run=False, now=now)
+
+    record = records["drifting_archetype"]
+    assert record["provenance"] == "calibrated"
+    assert record["drift"] is True
+
+
+def test_stable_archetype_has_no_drift(tmp_path):
+    telemetry_dir = tmp_path / "telemetry"
+    archetypes_dir = tmp_path / "archetypes"
+    telemetry_dir.mkdir()
+    archetypes_dir.mkdir()
+    now = pd.Timestamp("2026-01-01T00:00:00Z")
+    rng = np.random.default_rng(6)
+
+    # All 60 runs drawn from the same distribution, spread across the window.
+    _write_runs_csv(telemetry_dir, "history.csv", "stable_archetype", "model-x", rng, now, count=40, days_ago=70)
+    _write_runs_csv(telemetry_dir, "recent.csv", "stable_archetype", "model-x", rng, now, count=20, days_ago=2)
+
+    records = run_refit(str(telemetry_dir), str(archetypes_dir), dry_run=False, now=now)
+
+    record = records["stable_archetype"]
+    assert record["provenance"] == "calibrated"
+    assert record["drift"] is False
+
+
+def test_dry_run_does_not_write_files(tmp_path, capsys):
+    telemetry_dir = tmp_path / "telemetry"
+    archetypes_dir = tmp_path / "archetypes"
+    telemetry_dir.mkdir()
+    archetypes_dir.mkdir()
+    now = pd.Timestamp("2026-01-01T00:00:00Z")
+    rng = np.random.default_rng(7)
+
+    _write_runs_csv(telemetry_dir, "large.csv", "dry_run_archetype", "model-x", rng, now, count=40)
+
+    records = run_refit(str(telemetry_dir), str(archetypes_dir), dry_run=True, now=now)
+
+    assert "dry_run_archetype" in records
+    assert list(archetypes_dir.iterdir()) == []
+
+    captured = capsys.readouterr()
+    assert "dry_run_archetype" in captured.out
+    assert "dry-run, not written" in captured.out

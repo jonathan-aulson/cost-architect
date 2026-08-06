@@ -1,2 +1,372 @@
-"""Fit archetype distributions from harvested telemetry CSV files."""
+"""Fit archetype distributions from harvested telemetry CSV files.
+
+Reads every CSV under ``telemetry/``, groups the call-level rows into runs,
+derives per-run features (turns_per_run, first_turn_input, output_per_turn,
+cache_hit_rate, retry_rate, tool_result_size), fits a distribution per
+feature for each archetype using a 90-day recency-weighted window, and writes
+one YAML file per archetype into ``archetypes/``.
+
+Expected telemetry CSV columns::
+
+    run_id, parent_run_id, archetype, model_id, turn_index, retry_of,
+    input_uncached, cache_write, cache_read, output, reasoning,
+    tool_calls_count, timestamp
+
+Each row is one call (turn). ``retry_of`` is empty/NaN for an original turn
+and set to the ``turn_index`` it retries when the row represents a retry.
+
+This module is a script with side effects (reads telemetry/, writes
+archetypes/), so unlike engine/ it is not a pure function library -- but the
+fitting math itself (feature derivation, weighting, distribution fitting) is
+implemented as pure, independently testable functions.
+"""
+
+from __future__ import annotations
+
+import argparse
+import glob
+import math
+import os
+from typing import Any, Mapping
+
+import numpy as np
+import pandas as pd
+import yaml
+from scipy import stats
+
+REQUIRED_COLUMNS = (
+    "run_id",
+    "parent_run_id",
+    "archetype",
+    "model_id",
+    "turn_index",
+    "retry_of",
+    "input_uncached",
+    "cache_write",
+    "cache_read",
+    "output",
+    "reasoning",
+    "tool_calls_count",
+    "timestamp",
+)
+
+# Runs older than this are excluded from fitting entirely.
+RECENCY_WINDOW_DAYS = 90
+# Exponential recency weighting half-life within the window.
+RECENCY_HALF_LIFE_DAYS = 30
+# Window used for the KS drift check.
+DRIFT_WINDOW_DAYS = 30
+# Below this many runs (within the recency window) we keep prior/seeded params.
+SAMPLE_SIZE_FLOOR = 30
+DRIFT_P_THRESHOLD = 0.05
+# Minimum recent-window sample count needed to bother running a KS test.
+MIN_DRIFT_SAMPLE = 5
+
+# Fallback priors used when an archetype has never been calibrated and no
+# existing seeded YAML file is found for it.
+DEFAULT_SEED_FITTED = {
+    "turns_per_run": {"dist": "negbinom", "r": 4, "p": 0.4},
+    "first_turn_input": {"dist": "lognormal", "mu": math.log(1000) - 0.125, "sigma": 0.5},
+    "output_per_turn": {"dist": "lognormal", "mu": math.log(500) - 0.125, "sigma": 0.5},
+    "cache_hit_rate": {"dist": "beta", "a": 2, "b": 2},
+    "retry_rate": {"dist": "beta", "a": 1, "b": 20},
+    "tool_result_size": {"dist": "lognormal", "mu": math.log(500) - 0.125, "sigma": 0.5},
+}
+
+
+def load_telemetry(telemetry_dir: str) -> pd.DataFrame:
+    """Load and concatenate every CSV file under ``telemetry_dir``."""
+    paths = sorted(glob.glob(os.path.join(telemetry_dir, "*.csv")))
+    if not paths:
+        return pd.DataFrame(columns=REQUIRED_COLUMNS)
+
+    frames = [pd.read_csv(path) for path in paths]
+    df = pd.concat(frames, ignore_index=True)
+
+    missing = set(REQUIRED_COLUMNS) - set(df.columns)
+    if missing:
+        raise ValueError(f"Telemetry CSVs are missing required columns: {sorted(missing)}")
+
+    df["timestamp"] = pd.to_datetime(df["timestamp"], utc=True)
+    return df
+
+
+def derive_run_features(df: pd.DataFrame) -> pd.DataFrame:
+    """Collapse call-level telemetry rows into one feature row per run_id.
+
+    Feature derivation (per run, using only original, non-retry turns unless
+    noted otherwise):
+
+    - ``turns_per_run``: count of distinct original turns.
+    - ``first_turn_input``: total input (uncached + cache_write + cache_read)
+      of the turn_index==0 row.
+    - ``output_per_turn``: mean total output (output + reasoning) per turn.
+    - ``cache_hit_rate``: sum(cache_read) / sum(total input) across turns.
+    - ``retry_rate``: retry rows / original turns for the run.
+    - ``tool_result_size``: each turn's total input already bundles
+      accumulated history (see engine/simulate.py's context-accumulation
+      loop), so the marginal, newly-injected content at turn t is
+      approximated as ``input[t] - (input[t-1] + output[t-1])`` (floored at
+      0), averaged over turns 1..N-1. Single-turn runs fall back to using
+      first_turn_input as the estimate, since there is no later turn to
+      isolate the marginal contribution from.
+    """
+    if df.empty:
+        return pd.DataFrame(
+            columns=[
+                "run_id",
+                "archetype",
+                "model_id",
+                "timestamp",
+                "turns_per_run",
+                "first_turn_input",
+                "output_per_turn",
+                "cache_hit_rate",
+                "retry_rate",
+                "tool_result_size",
+            ]
+        )
+
+    df = df.copy()
+    df["total_input"] = df["input_uncached"] + df["cache_write"] + df["cache_read"]
+    df["total_output"] = df["output"] + df["reasoning"]
+    is_retry = df["retry_of"].notna()
+
+    rows = []
+    for run_id, run_df in df.groupby("run_id", sort=False):
+        originals = run_df.loc[~is_retry.loc[run_df.index]].sort_values("turn_index")
+        if originals.empty:
+            continue
+
+        inputs = originals["total_input"].to_numpy(dtype=float)
+        outputs = originals["total_output"].to_numpy(dtype=float)
+        turns_per_run = len(originals)
+
+        first_turn_input = float(inputs[0])
+        output_per_turn = float(np.mean(outputs))
+
+        total_input_sum = float(inputs.sum())
+        cache_hit_rate = float(originals["cache_read"].sum() / total_input_sum) if total_input_sum > 0 else 0.0
+
+        retry_count = int(is_retry.loc[run_df.index].sum())
+        retry_rate = retry_count / turns_per_run if turns_per_run > 0 else 0.0
+
+        if turns_per_run >= 2:
+            marginal = np.maximum(inputs[1:] - (inputs[:-1] + outputs[:-1]), 0.0)
+            tool_result_size = float(np.mean(marginal))
+        else:
+            tool_result_size = first_turn_input
+
+        rows.append(
+            {
+                "run_id": run_id,
+                "archetype": originals["archetype"].iloc[0],
+                "model_id": originals["model_id"].iloc[0],
+                "timestamp": originals["timestamp"].max(),
+                "turns_per_run": turns_per_run,
+                "first_turn_input": first_turn_input,
+                "output_per_turn": output_per_turn,
+                "cache_hit_rate": min(max(cache_hit_rate, 0.0), 1.0),
+                "retry_rate": min(max(retry_rate, 0.0), 1.0),
+                "tool_result_size": tool_result_size,
+            }
+        )
+
+    return pd.DataFrame(rows)
+
+
+def _recency_weights(timestamps: pd.Series, now: pd.Timestamp) -> np.ndarray:
+    """Exponential recency weight (half-life RECENCY_HALF_LIFE_DAYS) for each
+    timestamp; callers are expected to have already dropped rows older than
+    the RECENCY_WINDOW_DAYS window."""
+    age_days = (now - timestamps).dt.total_seconds() / 86400.0
+    age_days = np.clip(age_days.to_numpy(dtype=float), 0.0, None)
+    return 0.5 ** (age_days / RECENCY_HALF_LIFE_DAYS)
+
+
+def _weighted_mean_var(values: np.ndarray, weights: np.ndarray) -> tuple[float, float]:
+    weight_sum = weights.sum()
+    mean = float(np.sum(weights * values) / weight_sum)
+    variance = float(np.sum(weights * (values - mean) ** 2) / weight_sum)
+    return mean, variance
+
+
+def fit_lognormal(values: np.ndarray, weights: np.ndarray) -> dict[str, float]:
+    """Weighted moment fit of a lognormal distribution to strictly-positive
+    token magnitudes: mu/sigma are the weighted mean/std of log(values)."""
+    safe_values = np.clip(values, 1e-6, None)
+    log_values = np.log(safe_values)
+    mean, variance = _weighted_mean_var(log_values, weights)
+    sigma = math.sqrt(max(variance, 1e-9))
+    return {"dist": "lognormal", "mu": mean, "sigma": sigma}
+
+
+def fit_negbinom(values: np.ndarray, weights: np.ndarray) -> dict[str, float]:
+    """Weighted method-of-moments fit of a negative binomial to turn counts."""
+    mean, variance = _weighted_mean_var(values, weights)
+    mean = max(mean, 1e-6)
+    if variance <= mean:
+        # Underdispersed/degenerate: nudge variance up so r stays finite and
+        # positive instead of fitting a near-Poisson process with r -> inf.
+        variance = mean * 1.2
+    r = mean**2 / (variance - mean)
+    p = r / (r + mean)
+    return {"dist": "negbinom", "r": float(r), "p": float(min(max(p, 1e-6), 1 - 1e-6))}
+
+
+def fit_beta(values: np.ndarray, weights: np.ndarray) -> dict[str, float]:
+    """Weighted method-of-moments fit of a Beta distribution to a [0, 1]
+    rate (cache_hit_rate, retry_rate)."""
+    safe_values = np.clip(values, 1e-6, 1 - 1e-6)
+    mean, variance = _weighted_mean_var(safe_values, weights)
+    max_variance = mean * (1 - mean)
+    if variance >= max_variance:
+        variance = max_variance * 0.5
+    common = mean * (1 - mean) / variance - 1
+    a = max(mean * common, 1e-3)
+    b = max((1 - mean) * common, 1e-3)
+    return {"dist": "beta", "a": float(a), "b": float(b)}
+
+
+# Maps a run-feature column name to (fitter, output feature key).
+FEATURE_FITTERS = {
+    "turns_per_run": fit_negbinom,
+    "first_turn_input": fit_lognormal,
+    "output_per_turn": fit_lognormal,
+    "cache_hit_rate": fit_beta,
+    "retry_rate": fit_beta,
+    "tool_result_size": fit_lognormal,
+}
+
+
+def _distribution_cdf(spec: Mapping[str, Any]):
+    dist = spec["dist"]
+    if dist == "lognormal":
+        return lambda x: stats.lognorm.cdf(x, s=spec["sigma"], scale=math.exp(spec["mu"]))
+    if dist == "negbinom":
+        return lambda x: stats.nbinom.cdf(x, n=spec["r"], p=spec["p"])
+    if dist == "beta":
+        return lambda x: stats.beta.cdf(x, a=spec["a"], b=spec["b"])
+    raise ValueError(f"Unsupported distribution for KS test: {dist!r}")
+
+
+def _check_drift(run_features: pd.DataFrame, fitted: Mapping[str, Mapping[str, Any]], now: pd.Timestamp) -> bool:
+    """KS test each fitted feature against its most-recent-30-days sample;
+    flag drift if any feature's p-value falls below DRIFT_P_THRESHOLD."""
+    recent_cutoff = now - pd.Timedelta(days=DRIFT_WINDOW_DAYS)
+    recent = run_features.loc[run_features["timestamp"] >= recent_cutoff]
+    if len(recent) < MIN_DRIFT_SAMPLE:
+        return False
+
+    for feature_name, spec in fitted.items():
+        sample = recent[feature_name].to_numpy(dtype=float)
+        if len(sample) < MIN_DRIFT_SAMPLE:
+            continue
+        cdf = _distribution_cdf(spec)
+        _, p_value = stats.kstest(sample, cdf)
+        if p_value < DRIFT_P_THRESHOLD:
+            return True
+    return False
+
+
+def _load_existing_fitted(archetypes_dir: str, archetype: str) -> dict[str, Any] | None:
+    path = os.path.join(archetypes_dir, f"{archetype}.yaml")
+    if not os.path.exists(path):
+        return None
+    with open(path, "r", encoding="utf-8") as f:
+        existing = yaml.safe_load(f)
+    return existing.get("fitted") if existing else None
+
+
+def refit_archetype(
+    archetype: str,
+    run_features: pd.DataFrame,
+    archetypes_dir: str,
+    now: pd.Timestamp,
+) -> dict[str, Any]:
+    """Produce the YAML-ready record for a single archetype."""
+    sample_size = len(run_features)
+    scope_tags = sorted(run_features["model_id"].dropna().unique().tolist())
+
+    if sample_size < SAMPLE_SIZE_FLOOR:
+        provenance = "seeded"
+        existing = _load_existing_fitted(archetypes_dir, archetype)
+        fitted = existing if existing is not None else dict(DEFAULT_SEED_FITTED)
+        drift = False
+    else:
+        provenance = "calibrated"
+        weights = _recency_weights(run_features["timestamp"], now)
+        fitted = {
+            feature: fitter(run_features[feature].to_numpy(dtype=float), weights)
+            for feature, fitter in FEATURE_FITTERS.items()
+        }
+        drift = _check_drift(run_features, fitted, now)
+
+    return {
+        "archetype": archetype,
+        "scope_tags": scope_tags,
+        "sample_size": sample_size,
+        "provenance": provenance,
+        "fitted": fitted,
+        "last_refit": now.isoformat(),
+        "drift": drift,
+    }
+
+
+def run_refit(
+    telemetry_dir: str = "telemetry",
+    archetypes_dir: str = "archetypes",
+    dry_run: bool = False,
+    now: pd.Timestamp | None = None,
+) -> dict[str, dict[str, Any]]:
+    """End-to-end refit: load telemetry, derive features, fit per archetype,
+    and write (or, if dry_run, just return) the archetype YAML records.
+
+    Returns a dict keyed by archetype name mapping to the record that was
+    written (or would have been written under --dry-run).
+    """
+    now = now if now is not None else pd.Timestamp.now(tz="UTC")
+
+    df = load_telemetry(telemetry_dir)
+    run_features = derive_run_features(df)
+
+    window_cutoff = now - pd.Timedelta(days=RECENCY_WINDOW_DAYS)
+    windowed = run_features.loc[run_features["timestamp"] >= window_cutoff] if not run_features.empty else run_features
+
+    records: dict[str, dict[str, Any]] = {}
+    archetype_names = sorted(windowed["archetype"].dropna().unique().tolist()) if not windowed.empty else []
+    for archetype in archetype_names:
+        archetype_runs = windowed.loc[windowed["archetype"] == archetype]
+        record = refit_archetype(archetype, archetype_runs, archetypes_dir, now)
+        records[archetype] = record
+
+    if dry_run:
+        for archetype, record in records.items():
+            print(f"--- {archetype}.yaml (dry-run, not written) ---")
+            print(yaml.safe_dump(record, sort_keys=False))
+    else:
+        os.makedirs(archetypes_dir, exist_ok=True)
+        for archetype, record in records.items():
+            path = os.path.join(archetypes_dir, f"{archetype}.yaml")
+            with open(path, "w", encoding="utf-8") as f:
+                yaml.safe_dump(record, f, sort_keys=False)
+
+    return records
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--telemetry-dir", default="telemetry", help="Directory of telemetry CSV files.")
+    parser.add_argument("--archetypes-dir", default="archetypes", help="Directory to write archetype YAML files to.")
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Print what would be written without writing any files.",
+    )
+    args = parser.parse_args()
+    run_refit(telemetry_dir=args.telemetry_dir, archetypes_dir=args.archetypes_dir, dry_run=args.dry_run)
+
+
+if __name__ == "__main__":
+    main()
 
