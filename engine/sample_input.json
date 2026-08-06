@@ -1,0 +1,78 @@
+{
+  "trials": 10000,
+  "seed": 42,
+  "archetypes": {
+    "agentic_coding_medium_repo_turns": {
+      "dist": "negbinom",
+      "r": 4,
+      "p": 0.4
+    },
+    "agentic_coding_medium_repo_tool_result": {
+      "dist": "lognormal",
+      "mu": 8.8622,
+      "sigma": 0.5
+    },
+    "agentic_coding_medium_repo_output": {
+      "dist": "lognormal",
+      "mu": 6.9651,
+      "sigma": 0.5
+    },
+    "agentic_coding_medium_repo_cache_hit_rate": {
+      "dist": "beta",
+      "a": 6,
+      "b": 4
+    },
+    "agentic_coding_medium_repo_retry_rate": {
+      "dist": "beta",
+      "a": 2,
+      "b": 23
+    },
+    "agentic_coding_medium_repo_reasoning_multiplier": {
+      "dist": "beta_scaled",
+      "a": 2,
+      "b": 5,
+      "low": 1.0,
+      "high": 3.0
+    }
+  },
+  "model_profiles": {
+    "claude-sonnet-4": {
+      "context_window": 200000,
+      "long_context_threshold": 150000,
+      "reasoning_configured": true,
+      "cache_write_ratio": 0.25
+    }
+  },
+  "workload_graph": {
+    "org_id": "org",
+    "teams": [
+      {
+        "team_id": "team",
+        "projects": [
+          {
+            "project_id": "project",
+            "tasks": [
+              {
+                "task_id": "agentic_coding_medium_repo",
+                "presumed_model": "claude-sonnet-4",
+                "system_tokens": 0,
+                "tools_tokens": 0,
+                "tool_result_size": "agentic_coding_medium_repo_tool_result",
+                "turns_per_run": "agentic_coding_medium_repo_turns",
+                "cache_hit_rate": "agentic_coding_medium_repo_cache_hit_rate",
+                "output_per_turn": "agentic_coding_medium_repo_output",
+                "retry_rate": "agentic_coding_medium_repo_retry_rate",
+                "reasoning_multiplier": "agentic_coding_medium_repo_reasoning_multiplier",
+                "volume": {
+                  "runs_per_day": 5,
+                  "active_users": 3,
+                  "working_days": 20
+                }
+              }
+            ]
+          }
+        ]
+      }
+    ]
+  }
+}

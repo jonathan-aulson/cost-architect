@@ -469,10 +469,16 @@ def simulate(
 
 if __name__ == "__main__":  # pragma: no cover - convenience entry point
     import pathlib
+    import sys
 
-    input_path = pathlib.Path.cwd() / "input.json"
-    with open(input_path, "r", encoding="utf-8") as f:
-        payload = json.load(f)
+    if not sys.stdin.isatty():
+        # Support `python engine/simulate.py < some_input.json`.
+        payload = json.load(sys.stdin)
+    else:
+        # Default sandbox behavior: load input.json from the working dir.
+        input_path = pathlib.Path.cwd() / "input.json"
+        with open(input_path, "r", encoding="utf-8") as f:
+            payload = json.load(f)
 
     result = simulate(
         workload_graph=payload["workload_graph"],
