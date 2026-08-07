@@ -1,0 +1,53 @@
+archetype: agentic_coding_medium_repo
+scope_tags:
+  - agentic
+  - coding
+  - repo-size:medium
+  - model:claude-sonnet-4
+sample_size: 0
+provenance: seeded
+# Seeded (pre-telemetry) prior. Hand-authored to mirror engine/sample_input.json's
+# worked example. Agentic coding archetypes run ~1000x the token volume of a
+# chat/QA turn once the context-accumulation loop compounds across multiple
+# turns, and show ~30x run-to-run variance (wide sigma below) because repo
+# size, task complexity, and tool fan-out vary widely between runs. Will be
+# overwritten with a calibrated fit once >=30 real runs land in telemetry/.
+routing_assumption: >
+  Route here for multi-turn coding-agent sessions against a repo of moderate
+  size (roughly hundreds to a few thousand files). Assumes cache-aware models
+  (e.g. claude-sonnet-4) with prompt caching enabled; if the presumed model
+  lacks cache support, expect materially higher uncached-token totals than
+  this prior implies.
+fitted:
+  turns_per_run:
+    dist: negbinom
+    r: 4
+    p: 0.4
+  first_turn_input:
+    dist: lognormal
+    mu: 8.7422
+    sigma: 0.7
+  output_per_turn:
+    dist: lognormal
+    mu: 6.9101
+    sigma: 0.6
+  cache_hit_rate:
+    dist: beta
+    a: 6
+    b: 4
+  retry_rate:
+    dist: beta
+    a: 2
+    b: 23
+  tool_result_size:
+    dist: lognormal
+    mu: 7.4209
+    sigma: 0.6
+  reasoning_multiplier:
+    dist: beta_scaled
+    a: 2
+    b: 5
+    low: 1.0
+    high: 3.0
+last_refit: 2026-08-06T00:00:00+00:00
+drift: false

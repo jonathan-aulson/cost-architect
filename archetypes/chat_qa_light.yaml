@@ -1,0 +1,54 @@
+archetype: chat_qa_light
+scope_tags:
+  - chat
+  - qa
+  - single-turn-lean
+sample_size: 0
+provenance: seeded
+# Seeded (pre-telemetry) prior. Light chat/Q&A turns are the ~1x baseline
+# against which the agentic coding archetypes' "~1000x token volume" prior
+# is anchored: short, mostly single-turn exchanges with small prompts and
+# short answers, so token magnitudes here are two to three orders of
+# magnitude smaller than agentic_coding_medium_repo. Variance is comparatively
+# narrow (sigma 0.3) since chat prompt/answer lengths cluster tightly
+# relative to the wide, heavy-tailed distributions seen in agentic/doc
+# archetypes.
+routing_assumption: >
+  Route here for short, mostly single-turn conversational Q&A with little or
+  no tool use and low cache reuse (each question is largely independent of
+  the last). Not appropriate for sessions that carry significant multi-turn
+  context or repeated tool invocations -- route those to an agentic
+  archetype instead.
+fitted:
+  turns_per_run:
+    dist: negbinom
+    r: 2
+    p: 0.625
+  first_turn_input:
+    dist: lognormal
+    mu: 2.6631
+    sigma: 0.3
+  output_per_turn:
+    dist: lognormal
+    mu: 2.9507
+    sigma: 0.3
+  cache_hit_rate:
+    dist: beta
+    a: 1
+    b: 4
+  retry_rate:
+    dist: beta
+    a: 1
+    b: 49
+  tool_result_size:
+    dist: lognormal
+    mu: 2.2576
+    sigma: 0.3
+  reasoning_multiplier:
+    dist: beta_scaled
+    a: 1
+    b: 9
+    low: 1.0
+    high: 3.0
+last_refit: 2026-08-06T00:00:00+00:00
+drift: false

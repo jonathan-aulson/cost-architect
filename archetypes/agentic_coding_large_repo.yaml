@@ -1,0 +1,54 @@
+archetype: agentic_coding_large_repo
+scope_tags:
+  - agentic
+  - coding
+  - repo-size:large
+  - model:claude-sonnet-4
+sample_size: 0
+provenance: seeded
+# Seeded (pre-telemetry) prior. Scales up agentic_coding_medium_repo for a
+# large/monorepo-scale codebase: more turns per run (deeper tool-call chains
+# to navigate a bigger tree) and larger first-turn/tool-result payloads
+# (bigger files, more search-result context). Kept in the same ~1000x-vs-chat,
+# ~30x run-to-run variance regime, with sigma nudged even wider than the
+# medium-repo archetype since large-repo sessions have a heavier tail (a
+# handful of runs touch huge generated files or full-repo greps).
+routing_assumption: >
+  Route here for multi-turn coding-agent sessions against a large repo
+  (tens of thousands+ of files, monorepo-scale). Expect materially higher
+  context-window overflow / long-context-threshold-crossing rates than the
+  medium-repo archetype; consider this a signal to prefer models with the
+  largest available context window.
+fitted:
+  turns_per_run:
+    dist: negbinom
+    r: 5
+    p: 0.3
+  first_turn_input:
+    dist: lognormal
+    mu: 9.4985
+    sigma: 0.9
+  output_per_turn:
+    dist: lognormal
+    mu: 7.2505
+    sigma: 0.7
+  cache_hit_rate:
+    dist: beta
+    a: 7
+    b: 3
+  retry_rate:
+    dist: beta
+    a: 3
+    b: 27
+  tool_result_size:
+    dist: lognormal
+    mu: 7.9740
+    sigma: 0.8
+  reasoning_multiplier:
+    dist: beta_scaled
+    a: 2
+    b: 4
+    low: 1.0
+    high: 3.0
+last_refit: 2026-08-06T00:00:00+00:00
+drift: false

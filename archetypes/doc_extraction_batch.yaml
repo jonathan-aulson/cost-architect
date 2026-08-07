@@ -1,0 +1,54 @@
+archetype: doc_extraction_batch
+scope_tags:
+  - doc-extraction
+  - batch
+  - single-turn
+sample_size: 0
+provenance: seeded
+# Seeded (pre-telemetry) prior. Batch document-extraction jobs are
+# effectively single-shot: one large document goes in, one small structured
+# payload comes out, so turns_per_run is pinned near 1 (r/p chosen for
+# mean ~=1.0, low variance in turn count). Input-token magnitude rivals the
+# agentic archetypes (whole documents can be large) and carries similarly
+# wide, ~30x run-to-run variance because document size varies enormously
+# across a batch, while output is small and comparatively tight (structured
+# extraction results don't balloon the way free-form agent output can).
+routing_assumption: >
+  Route here for single-shot, high-throughput document extraction/parsing
+  jobs (e.g. OCR post-processing, structured field extraction) where each
+  run ingests one document and returns a small structured result. Low cache
+  reuse is expected (each document is largely unique); do not use this
+  archetype for multi-turn conversational document Q&A.
+fitted:
+  turns_per_run:
+    dist: negbinom
+    r: 5
+    p: 0.833
+  first_turn_input:
+    dist: lognormal
+    mu: 9.2958
+    sigma: 0.8
+  output_per_turn:
+    dist: lognormal
+    mu: 5.6238
+    sigma: 0.4
+  cache_hit_rate:
+    dist: beta
+    a: 1
+    b: 9
+  retry_rate:
+    dist: beta
+    a: 1
+    b: 33
+  tool_result_size:
+    dist: lognormal
+    mu: 6.0346
+    sigma: 0.6
+  reasoning_multiplier:
+    dist: beta_scaled
+    a: 1
+    b: 19
+    low: 1.0
+    high: 3.0
+last_refit: 2026-08-06T00:00:00+00:00
+drift: false
