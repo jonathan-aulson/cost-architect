@@ -33,9 +33,6 @@ jobs:
         run: |
           if [ -n "$(git status --porcelain -- archetypes/)" ]; then
             echo "changed=true" >> "$GITHUB_OUTPUT"
-            # One path per line, relative to this working-directory, for the
-            # ingestion step below.
-            git status --porcelain -- archetypes/ | awk '{print $2}' > /tmp/changed_archetypes.txt
           else
             echo "changed=false" >> "$GITHUB_OUTPUT"
           fi
@@ -49,58 +46,6 @@ jobs:
           git commit -m "nightly refit $(date -u +%Y-%m-%d)"
           git push
 
-      # --------------------------------------------------------------------
-      # Requires four repository secrets (OAuth2 client-credentials flow):
-      #   ACCELERATOR_CLIENT_ID     - OAuth client id issued by the platform
-      #   ACCELERATOR_CLIENT_SECRET - OAuth client secret issued by the platform
-      #   ACCELERATOR_TOKEN_URL     - the OAuth token endpoint
-      #                               (e.g. https://accelerator-auth.example.com/oauth/token)
-      #   ACCELERATOR_DP_URL        - the Accelerator Data Product ingestion
-      #                               endpoint base URL (e.g. https://accelerator-dp.example.com/api/archetypes)
-      #
-      # To add them: repo Settings -> Secrets and variables -> Actions ->
-      # "New repository secret", then create each of the four names above
-      # with its corresponding value. (Org- or environment-scoped secrets
-      # work too, as long as this workflow/job can read them.)
-      # --------------------------------------------------------------------
-      - name: Fetch OAuth access token
-        if: steps.detect.outputs.changed == 'true'
-        id: auth
-        env:
-          ACCELERATOR_TOKEN_URL: ${{ secrets.ACCELERATOR_TOKEN_URL }}
-          ACCELERATOR_CLIENT_ID: ${{ secrets.ACCELERATOR_CLIENT_ID }}
-          ACCELERATOR_CLIENT_SECRET: ${{ secrets.ACCELERATOR_CLIENT_SECRET }}
-        run: |
-          token_response="$(curl --fail --silent --show-error \
-            --request POST \
-            --data-urlencode "grant_type=client_credentials" \
-            --data-urlencode "client_id=${ACCELERATOR_CLIENT_ID}" \
-            --data-urlencode "client_secret=${ACCELERATOR_CLIENT_SECRET}" \
-            "${ACCELERATOR_TOKEN_URL}")"
-          access_token="$(echo "$token_response" | jq -r '.access_token')"
-          if [ -z "$access_token" ] || [ "$access_token" = "null" ]; then
-            echo "::error::Failed to obtain access_token from ACCELERATOR_TOKEN_URL response"
-            exit 1
-          fi
-          echo "::add-mask::$access_token"
-          echo "access_token=$access_token" >> "$GITHUB_OUTPUT"
-
-      - name: Push changed archetypes to Accelerator Data Product
-        if: steps.detect.outputs.changed == 'true'
-        env:
-          ACCELERATOR_DP_URL: ${{ secrets.ACCELERATOR_DP_URL }}
-          ACCESS_TOKEN: ${{ steps.auth.outputs.access_token }}
-        run: |
-          while IFS= read -r file; do
-            echo "Publishing $file to Accelerator Data Product..."
-            # TODO: paste the exact Accelerator Data Product ingestion
-            # endpoint path below (e.g. "$ACCELERATOR_DP_URL/archetypes" or
-            # "$ACCELERATOR_DP_URL/v1/ingest") and adjust the content-type /
-            # payload shape to whatever that API expects.
-            curl --fail --silent --show-error \
-              --request POST \
-              --header "Authorization: Bearer ${ACCESS_TOKEN}" \
-              --header "Content-Type: application/yaml" \
-              --data-binary "@${file}" \
-              "${ACCELERATOR_DP_URL}"
-          done < /tmp/changed_archetypes.txt
+      # Archetype YAML files are committed straight to archetypes/ above and
+      # the Accelerator Data Product auto-crawls this repo, so no explicit
+      # re-index/ingestion push is needed here.
