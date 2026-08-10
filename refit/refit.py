@@ -128,6 +128,34 @@ def derive_run_features(df: pd.DataFrame) -> pd.DataFrame:
         )
 
     df = df.copy()
+    # Coarse sources (e.g. Copilot org-level daily metrics, normalized with
+    # archetype == "copilot_org_daily_coarse") intentionally null out
+    # input_uncached/output since only a total_tokens_used aggregate is
+    # available (see normalizeCopilotRecords in the gateway repo). Without
+    # this filter those rows survive into total_input/total_output as NaN,
+    # which then NaN-pollutes every derived feature for that "archetype" and
+    # risks scipy fitting crashing or silently producing garbage params
+    # during the unattended nightly refit. cache_write/cache_read/reasoning
+    # are legitimately null for other, otherwise-usable vendor sources (e.g.
+    # OpenAI-style usage has no "cache write" concept), so those are treated
+    # as 0 rather than used to exclude a row.
+    df = df.dropna(subset=["input_uncached", "output"])
+    df[["cache_write", "cache_read", "reasoning"]] = df[["cache_write", "cache_read", "reasoning"]].fillna(0)
+    if df.empty:
+        return pd.DataFrame(
+            columns=[
+                "run_id",
+                "archetype",
+                "model_id",
+                "timestamp",
+                "turns_per_run",
+                "first_turn_input",
+                "output_per_turn",
+                "cache_hit_rate",
+                "retry_rate",
+                "tool_result_size",
+            ]
+        )
     df["total_input"] = df["input_uncached"] + df["cache_write"] + df["cache_read"]
     df["total_output"] = df["output"] + df["reasoning"]
     is_retry = df["retry_of"].notna()
@@ -251,18 +279,33 @@ def _distribution_cdf(spec: Mapping[str, Any]):
 
 
 def _check_drift(run_features: pd.DataFrame, fitted: Mapping[str, Mapping[str, Any]], now: pd.Timestamp) -> bool:
-    """KS test each fitted feature against its most-recent-30-days sample;
-    flag drift if any feature's p-value falls below DRIFT_P_THRESHOLD."""
+    """KS test the most-recent-30-days sample against a distribution fit
+    from OLDER data only, flagging drift if any feature's p-value falls
+    below DRIFT_P_THRESHOLD.
+
+    ``fitted`` (the params actually being written to the archetype file) is
+    deliberately NOT used for this comparison: it was fit from the full
+    recency-weighted window, which already includes the recent 30 days
+    being tested. Testing the recent sample against a distribution built in
+    part from that same sample is self-referential and biases towards
+    never detecting drift. Instead, a held-out distribution is refit here
+    using only data older than the recent window, so the KS test compares
+    truly out-of-sample recent behavior against prior behavior.
+    """
     recent_cutoff = now - pd.Timedelta(days=DRIFT_WINDOW_DAYS)
     recent = run_features.loc[run_features["timestamp"] >= recent_cutoff]
-    if len(recent) < MIN_DRIFT_SAMPLE:
+    older = run_features.loc[run_features["timestamp"] < recent_cutoff]
+    if len(recent) < MIN_DRIFT_SAMPLE or len(older) < MIN_DRIFT_SAMPLE:
         return False
 
-    for feature_name, spec in fitted.items():
+    older_weights = _recency_weights(older["timestamp"], now)
+
+    for feature_name, fitter in FEATURE_FITTERS.items():
         sample = recent[feature_name].to_numpy(dtype=float)
         if len(sample) < MIN_DRIFT_SAMPLE:
             continue
-        cdf = _distribution_cdf(spec)
+        historical_spec = fitter(older[feature_name].to_numpy(dtype=float), older_weights)
+        cdf = _distribution_cdf(historical_spec)
         _, p_value = stats.kstest(sample, cdf)
         if p_value < DRIFT_P_THRESHOLD:
             return True

@@ -219,7 +219,23 @@ def _simulate_task_runs(
         tool_result = _sample_factor(
             "tool_result_size", task.get("tool_result_size", 0), trials, archetypes, rng, fixed_factors
         )
-        input_t = system_tokens + tools_tokens + accumulated_history + tool_result
+        if t == 0 and "first_turn_input" in task:
+            # Calibrated archetypes (see refit.py / engine/archetype_loader.py)
+            # fit a dedicated first_turn_input distribution from real
+            # telemetry rather than tool_result_size, because a run's first
+            # call has no accumulated_history yet and its measured input
+            # already bundles whatever system/tool overhead really occurred.
+            # Use it directly for turn 0's input; feed the same sampled value
+            # in as this turn's "tool_result" so the history-growth formula
+            # below (accumulated_history += tool_result + output_t) correctly
+            # carries forward the whole first-turn input, not just a
+            # tool_result_size draw layered under system_tokens/tools_tokens.
+            input_t = _sample_factor(
+                "first_turn_input", task["first_turn_input"], trials, archetypes, rng, fixed_factors
+            )
+            tool_result = input_t
+        else:
+            input_t = system_tokens + tools_tokens + accumulated_history + tool_result
 
         cache_hit_rate = np.clip(
             _sample_factor(
@@ -263,12 +279,16 @@ def _simulate_task_runs(
         retried = rng.random(trials) < retry_rate
         retry_multiplier = np.where(retried, 2.0, 1.0)
 
-        # Context window truncation: cap this turn's input to whatever budget
-        # remains, and flag an overflow event the first time a trial is capped.
-        prospective_context = accumulated_history + input_t
-        over_budget = active & (prospective_context > context_window)
-        available_budget = np.maximum(context_window - accumulated_history, 0.0)
-        input_t_capped = np.where(over_budget, available_budget, input_t)
+        # Context window truncation: input_t already represents the FULL
+        # context sent this turn (it already includes accumulated_history
+        # via the input_t formula above), so the budget check compares it
+        # directly. Adding accumulated_history again here would double-count
+        # prior turns' context on every comparison and on every history
+        # update below, causing near-exponential (not merely superlinear)
+        # runaway growth -- that was a real bug in an earlier version of
+        # this loop and is exactly why it's called out here.
+        over_budget = active & (input_t > context_window)
+        input_t_capped = np.where(over_budget, context_window, input_t)
         scale = np.divide(
             input_t_capped, input_t, out=np.ones_like(input_t), where=input_t > 0
         )
@@ -277,18 +297,34 @@ def _simulate_task_runs(
         uncached = uncached * scale
 
         overflow_flag = overflow_flag | over_budget
-        threshold_flag = threshold_flag | (active & (prospective_context >= long_context_threshold))
+        threshold_flag = threshold_flag | (active & (input_t >= long_context_threshold))
 
         totals["input_uncached"] += np.where(active, uncached * retry_multiplier, 0.0)
         totals["input_cache_write"] += np.where(active, cache_write * retry_multiplier, 0.0)
         totals["input_cache_read"] += np.where(active, cache_read * retry_multiplier, 0.0)
-        totals["output"] += np.where(active, output_t * retry_multiplier, 0.0)
+        # "output" and "output_reasoning" are reported as non-overlapping
+        # components of total output tokens (mirroring how input_uncached /
+        # input_cache_write / input_cache_read subdivide total input) -- so
+        # totals["output"] holds base (non-reasoning) tokens only here, and
+        # totals["output_reasoning"] below holds the reasoning-only overage.
+        # Summing both gives the true total output tokens billed for the turn.
+        totals["output"] += np.where(active, output_base * retry_multiplier, 0.0)
         totals["output_reasoning"] += np.where(active, output_reasoning_t * retry_multiplier, 0.0)
 
         newly_truncated = active & over_budget
         grows = active & ~newly_truncated
+        # Only the marginal new content this turn (the tool result plus the
+        # model's output) is folded into the running history. system_tokens/
+        # tools_tokens are re-added fresh each turn via input_t's own formula
+        # (they represent a system prompt/tool schema resent every call, not
+        # part of the growing transcript), so accumulating input_t itself
+        # here (which already contains accumulated_history) would double-
+        # count prior turns' context on every turn. This matches refit.py's
+        # own marginal-tool-result derivation (input[t] - (input[t-1] +
+        # output[t-1])), which only recovers tool_result_t correctly under
+        # this same accumulation rule.
         accumulated_history = np.where(
-            grows, accumulated_history + input_t_capped + output_t, accumulated_history
+            grows, accumulated_history + tool_result + output_t, accumulated_history
         )
         truncated = truncated | newly_truncated
 
@@ -395,6 +431,8 @@ def _run_graph(
                 run_result = _simulate_task_runs(task, model_profile, archetypes, trials, rng, fixed_factors)
 
                 task_totals = {cls: run_result[cls] * task_mult for cls in TOKEN_CLASSES}
+                # TOKEN_CLASSES are now non-overlapping (output vs.
+                # output_reasoning), so a plain sum is the true grand total.
                 grand_total += sum(task_totals.values())
 
                 expected_runs = float(np.mean(task_mult))

@@ -134,6 +134,48 @@ def test_derive_run_features_matches_construction():
     assert row["tool_result_size"] == pytest.approx(150.0, abs=1e-6)
 
 
+def test_derive_run_features_drops_coarse_rows_missing_input_or_output():
+    """Rows from a coarse source (e.g. Copilot org-level daily metrics, which
+    null out input_uncached/output since only a daily total is available)
+    must be excluded entirely rather than NaN-polluting derived features or
+    crashing the distribution fitters."""
+    now = pd.Timestamp("2026-01-01T00:00:00Z")
+    coarse_rows = [
+        {
+            "run_id": "coarse-run-1",
+            "parent_run_id": None,
+            "archetype": "copilot_org_daily_coarse",
+            "model_id": "unknown",
+            "turn_index": 0,
+            "retry_of": None,
+            "input_uncached": None,
+            "cache_write": None,
+            "cache_read": None,
+            "output": None,
+            "reasoning": None,
+            "tool_calls_count": None,
+            "timestamp": now,
+        }
+    ]
+    good_rows = _build_run_rows(
+        run_id="run-good",
+        archetype="demo",
+        model_id="model-x",
+        timestamp=now,
+        turns=2,
+        first_input=500.0,
+        per_turn_output=100.0,
+        tool_result=50.0,
+        cache_hit_rate=0.3,
+    )
+    df = pd.DataFrame(coarse_rows + good_rows)
+
+    features = derive_run_features(df)
+
+    assert set(features["run_id"]) == {"run-good"}
+    assert not features.isna().any().any()
+
+
 def test_load_telemetry_concatenates_all_csvs(tmp_path):
     telemetry_dir = tmp_path / "telemetry"
     telemetry_dir.mkdir()
