@@ -64,3 +64,40 @@ def test_seeded_archetype_flows_end_to_end_through_simulate():
     for cls_percentiles in percentiles.values():
         assert cls_percentiles["p95"] >= cls_percentiles["p80"] >= cls_percentiles["p50"]
         assert cls_percentiles["p50"] >= 0
+
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+
+
+def _profiles():
+    return {"m": {
+        "context_window": 1_000_000,
+        "long_context_threshold": 200_000,
+        "reasoning_configured": True,
+        "cache_write_ratio": 0.25,
+    }}
+
+
+def _graph(task):
+    return {"org_id": "o", "teams": [{"team_id": "t",
+            "projects": [{"project_id": "p", "tasks": [task]}]}]}
+
+
+def test_built_task_has_no_field_the_engine_ignores():
+    task = build_task_from_archetype(
+        REPO_ROOT / "archetypes/agentic_coding_medium_repo.yaml", "t1", "m")
+    assert "task_multiplier" not in task
+
+
+def test_volume_reaches_the_engine():
+    """Assert MEAN scaling, not percentile linearity -- after A1 a period total
+    is a sum of independent runs, so its mean scales linearly but its
+    percentiles do not."""
+    def p50_for(runs_per_day):
+        task = build_task_from_archetype(
+            REPO_ROOT / "archetypes/agentic_coding_medium_repo.yaml", "t1", "m",
+            volume={"runs_per_day": runs_per_day, "working_days": 1, "active_users": 1})
+        result = simulate(_graph(task), {}, _profiles(), trials=800, seed=3)
+        return result["rollup"]["by_model"]["m"]["percentiles"]["input_uncached"]["p50"]
+
+    assert p50_for(10) > p50_for(1) * 5

@@ -78,7 +78,7 @@ def build_task_from_archetype(
     *,
     system_tokens: Any = 0,
     tools_tokens: Any = 0,
-    task_multiplier: Any = 1.0,
+    volume: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Build a ready-to-use simulate() task dict from an archetype file.
 
@@ -87,13 +87,26 @@ def build_task_from_archetype(
     resent every turn, not something refit.py observes per run), so callers
     supply them explicitly; they default to 0 if the caller has no better
     estimate.
+
+    ``volume`` is emitted verbatim as the task's ``volume`` block, which is
+    the ONLY volume field ``simulate()`` reads (see
+    ``_sample_level_multiplier``): any of ``runs_per_day``, ``active_users``,
+    ``working_days``, each a literal number, a distribution spec, or an
+    archetype reference.
+
+    This function used to emit ``task_multiplier`` instead. ``simulate()``
+    never read that key, so every caller that set it got a silent 1x --
+    passing ``task_multiplier=99`` changed nothing (spec F5). The field is
+    removed rather than aliased, so a stale caller fails loudly on the
+    keyword instead of quietly estimating one run.
     """
     task = {
         "task_id": task_id,
         "presumed_model": presumed_model,
         "system_tokens": system_tokens,
         "tools_tokens": tools_tokens,
-        "task_multiplier": task_multiplier,
     }
+    if volume is not None:
+        task["volume"] = dict(volume)
     task.update(load_archetype_task_fields(path))
     return task
