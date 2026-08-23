@@ -1,6 +1,7 @@
 numpy
 scipy
 pyyaml
+ruamel.yaml
 pandas
 pytest
 jsonschema

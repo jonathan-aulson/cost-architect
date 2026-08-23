@@ -8,7 +8,8 @@ Supported sources (``--source``):
   field names (``input_tokens``, ``cache_creation_input_tokens``,
   ``cache_read_input_tokens``, ``output_tokens``). Anthropic's
   ``input_tokens`` already excludes cached tokens, so it maps directly onto
-  ``input_uncached``.
+  ``input_uncached``. Anthropic does NOT break thinking tokens out of
+  ``output_tokens``, so ``reasoning`` is always null for this source.
 - ``copilot-cli``: GitHub Copilot CLI / OpenAI-style JSONL, one JSON object
   per line, with a nested ``usage`` object using OpenAI's field names
   (``prompt_tokens``, ``completion_tokens``, ``prompt_tokens_details.
@@ -77,8 +78,16 @@ def normalize_claude_code(path: str) -> pd.DataFrame:
         row["input_uncached"] = usage.get("input_tokens")
         row["cache_write"] = usage.get("cache_creation_input_tokens")
         row["cache_read"] = usage.get("cache_read_input_tokens")
+        # Decision D-B: `output` is the BASE output, excluding reasoning.
+        # The Anthropic Messages API emits no separable thinking count --
+        # there is no `thinking_tokens` field, and `output_tokens` cannot be
+        # decomposed -- so reasoning is UNOBSERVABLE for this source and is
+        # recorded as null. It must never be written as 0: that would assert
+        # "this model never reasons" and let refit fit reasoning_multiplier
+        # to a degenerate 1.0, stamping a data gap as a calibrated fact.
+        # refit/refit.py carries the seeded reasoning prior forward instead.
         row["output"] = usage.get("output_tokens")
-        row["reasoning"] = usage.get("thinking_tokens")
+        row["reasoning"] = None
         row["tool_calls_count"] = record.get("tool_use_count")
         row["timestamp"] = record.get("created_at")
         rows.append(row)

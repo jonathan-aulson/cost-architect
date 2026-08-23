@@ -1,0 +1,30 @@
+# Project -> archetype map (decision D-C).
+#
+# Real telemetry's `archetype` column does NOT hold archetype names. The
+# gateway's normalizer sets it from the `[TRACE_META] project=` marker, so it
+# holds PROJECT names -- `billing`, `claims-portal`, and so on. Without this
+# map the nightly refit groups on those names and writes
+# `archetypes/billing.yaml`, calibrating nothing that any estimate reads.
+#
+# Rules:
+#   * A tag listed here is calibrated into the archetype it names.
+#   * A tag that already names a file in `archetypes/` maps to itself, so an
+#     entry is only needed for a genuine project tag.
+#   * Anything else is UNMAPPED. The nightly refit reports it by name with its
+#     run count and calibrates nothing for it. It is never silently dropped,
+#     and it never fails the nightly job on its own.
+#
+# Every instrumented project needs an entry here before its telemetry can
+# calibrate anything. This file is versioned so a mapping change is reviewable
+# alongside the archetype it re-points.
+version: 1
+
+# No projects are instrumented yet -- Application Insights credentials do not
+# exist, so `telemetry/` holds no real CSVs. Add entries as projects come
+# online, e.g.:
+#
+#   projects:
+#     billing: agentic_coding_medium_repo
+#     claims-portal: agentic_coding_large_repo
+#     support-bot: chat_qa_light
+projects: {}
