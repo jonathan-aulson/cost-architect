@@ -48,14 +48,20 @@ def _build_run_rows(
     tool_result,
     cache_hit_rate,
     n_retries=0,
+    per_turn_reasoning=0.0,
 ):
     """Build call-level telemetry rows for one run with deterministic,
     reconstructible features:
 
     - turns_per_run == turns
     - first_turn_input == first_input
-    - output_per_turn == per_turn_output (constant across turns)
-    - tool_result_size == tool_result (constant marginal growth per turn)
+    - output_per_turn == per_turn_output (constant BASE output across turns,
+      excluding reasoning -- see decision D-B)
+    - reasoning_multiplier == (per_turn_output + per_turn_reasoning) /
+      per_turn_output
+    - tool_result_size == tool_result (constant marginal growth per turn).
+      Context accumulates base output AND reasoning, so the row-to-row input
+      growth is per_turn_output + per_turn_reasoning + tool_result.
     - cache_hit_rate == cache_hit_rate (same split fraction every turn)
     - retry_rate == n_retries / turns
     """
@@ -78,12 +84,12 @@ def _build_run_rows(
                 "cache_write": cache_write,
                 "cache_read": cache_read,
                 "output": per_turn_output,
-                "reasoning": 0.0,
+                "reasoning": per_turn_reasoning,
                 "tool_calls_count": 1,
                 "timestamp": timestamp,
             }
         )
-        current_input = current_input + per_turn_output + tool_result
+        current_input = current_input + per_turn_output + per_turn_reasoning + tool_result
 
     for i in range(n_retries):
         rows.append(
@@ -474,3 +480,157 @@ def test_fit_beta_still_recovers_a_dispersed_sample():
     assert spec["a"] + spec["b"] < refit_module.MAX_BETA_CONCENTRATION
     assert math.isfinite(spec["a"]) and math.isfinite(spec["b"])
     assert spec["a"] > 0 and spec["b"] > 0
+
+
+# --- B2: one reasoning-token convention (decision D-B) --------------------
+#
+# `output` is the BASE output, EXCLUDING reasoning. `reasoning` is a separate
+# figure. The engine treats output_per_turn as the pre-reasoning base and
+# multiplies it by reasoning_multiplier, so fitting output_per_turn from
+# base + reasoning double-counts reasoning on every calibrated archetype.
+
+
+def test_output_per_turn_excludes_reasoning_and_multiplier_carries_it():
+    now = pd.Timestamp("2026-01-01T00:00:00Z")
+    rows = _build_run_rows(
+        run_id="run-r",
+        archetype="demo",
+        model_id="model-x",
+        timestamp=now,
+        turns=3,
+        first_input=1000.0,
+        per_turn_output=100.0,
+        tool_result=150.0,
+        cache_hit_rate=0.4,
+        per_turn_reasoning=50.0,
+    )
+    features = derive_run_features(pd.DataFrame(rows))
+
+    row = features.iloc[0]
+    # Base output only. Fitting 150.0 here and then multiplying by the
+    # reasoning multiplier in the engine bills reasoning twice.
+    assert row["output_per_turn"] == pytest.approx(100.0)
+    assert row["reasoning_multiplier"] == pytest.approx(1.5)
+    assert row["zero_output_turns"] == 0
+    # The marginal still uses TOTAL output, because base + reasoning is what
+    # actually entered the next turn's context.
+    assert row["tool_result_size"] == pytest.approx(150.0, abs=1e-6)
+
+
+def test_reasoning_multiplier_is_one_when_the_source_reports_no_reasoning():
+    now = pd.Timestamp("2026-01-01T00:00:00Z")
+    rows = _build_run_rows(
+        run_id="run-noreason",
+        archetype="demo",
+        model_id="model-x",
+        timestamp=now,
+        turns=4,
+        first_input=800.0,
+        per_turn_output=200.0,
+        tool_result=100.0,
+        cache_hit_rate=0.5,
+    )
+    features = derive_run_features(pd.DataFrame(rows))
+
+    row = features.iloc[0]
+    assert row["reasoning_multiplier"] == pytest.approx(1.0)
+    assert row["output_per_turn"] == pytest.approx(200.0)
+    assert row["zero_output_turns"] == 0
+
+
+def test_pure_reasoning_turn_is_excluded_from_both_statistics():
+    """Spec N3. A turn that emitted only reasoning has no base output and an
+    undefined ratio. Dropping it from the multiplier while still averaging its
+    zero into output_per_turn makes the reconstruction WORSE (10.5x
+    understatement) than leaving both in (8.4x). It must be excluded from
+    BOTH -- and the fact that it happened must be recorded, not discarded.
+    """
+    now = pd.Timestamp("2026-01-01T00:00:00Z")
+    rows = [
+        {
+            "run_id": "run-thinky",
+            "parent_run_id": None,
+            "archetype": "demo",
+            "model_id": "model-x",
+            "turn_index": 0,
+            "retry_of": None,
+            "input_uncached": 1000.0,
+            "cache_write": 0.0,
+            "cache_read": 0.0,
+            "output": 100.0,
+            "reasoning": 0.0,
+            "tool_calls_count": 1,
+            "timestamp": now,
+        },
+        {
+            "run_id": "run-thinky",
+            "parent_run_id": None,
+            "archetype": "demo",
+            "model_id": "model-x",
+            "turn_index": 1,
+            "retry_of": None,
+            "input_uncached": 1200.0,
+            "cache_write": 0.0,
+            "cache_read": 0.0,
+            "output": 0.0,
+            "reasoning": 950.0,
+            "tool_calls_count": 1,
+            "timestamp": now,
+        },
+    ]
+    features = derive_run_features(pd.DataFrame(rows))
+
+    row = features.iloc[0]
+    assert row["output_per_turn"] == pytest.approx(100.0)
+    assert row["reasoning_multiplier"] == pytest.approx(1.0)
+    # The dropped turn is reported, not silently lost.
+    assert row["zero_output_turns"] == 1
+
+    reconstructed = row["output_per_turn"] * row["reasoning_multiplier"]
+    billable_mean_total_output = 100.0  # mean of (base + reasoning) over billable turns
+    assert reconstructed == pytest.approx(billable_mean_total_output, rel=0.10)
+
+
+def test_fit_beta_scaled_recovers_a_known_band():
+    """`high` comes from the existing prior, not the sample maximum (R17):
+    a sample max grows with n, is outlier-driven, and truncates the tail so
+    the engine can never sample above what has already been observed."""
+    rng = np.random.default_rng(4242)
+    values = 1.0 + 2.0 * rng.beta(2, 5, size=5000)
+    weights = np.ones(5000)
+
+    spec = refit_module.fit_beta_scaled(values, weights, 1.0, 3.0)
+
+    assert spec["dist"] == "beta_scaled"
+    assert spec["low"] == 1.0
+    assert spec["high"] == 3.0
+    fitted_mean = spec["low"] + (spec["high"] - spec["low"]) * spec["a"] / (spec["a"] + spec["b"])
+    assert fitted_mean == pytest.approx(1.0 + 2.0 * 2 / 7, rel=0.05)
+
+
+def test_fit_beta_scaled_survives_a_constant_input():
+    spec = refit_module.fit_beta_scaled(np.full(40, 1.0), np.ones(40), 1.0, 3.0)
+
+    assert math.isfinite(spec["a"]) and math.isfinite(spec["b"])
+    assert spec["a"] > 0 and spec["b"] > 0
+    assert spec["low"] == 1.0 and spec["high"] == 3.0
+
+
+def test_calibrated_archetype_fits_reasoning_multiplier_from_the_prior_band(tmp_path):
+    telemetry_dir = tmp_path / "telemetry"
+    archetypes_dir = tmp_path / "archetypes"
+    telemetry_dir.mkdir()
+    archetypes_dir.mkdir()
+    now = pd.Timestamp("2026-01-01T00:00:00Z")
+    rng = np.random.default_rng(31)
+
+    _write_runs_csv(telemetry_dir, "large.csv", "reasoning_archetype", "model-x", rng, now, count=45)
+
+    records = run_refit(str(telemetry_dir), str(archetypes_dir), dry_run=False, now=now)
+    fitted = records["reasoning_archetype"]["fitted"]
+
+    assert fitted["reasoning_multiplier"]["dist"] == "beta_scaled"
+    # No prior on disk for this archetype: fall back to the band the shipped
+    # archetypes/*.yaml use.
+    assert fitted["reasoning_multiplier"]["low"] == 1.0
+    assert fitted["reasoning_multiplier"]["high"] == 3.0

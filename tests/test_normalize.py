@@ -4,6 +4,7 @@ with vendor cache/reasoning fields correctly mapped and missing columns
 filled with nulls.
 """
 
+import json
 import math
 import os
 
@@ -41,7 +42,11 @@ def test_claude_code_normalizes_to_standard_schema_and_maps_cache_fields():
     assert retry_row["run_id"] == "run-abc123"
     assert retry_row["turn_index"] == 1
     assert not _is_null(retry_row["retry_of"])
-    assert retry_row["reasoning"] == 210  # thinking_tokens
+    # Reasoning is UNOBSERVABLE for this source: the Anthropic Messages API
+    # does not break thinking tokens out of output_tokens, and emits no
+    # `thinking_tokens` field at all. The fixture used to carry a phantom
+    # 210 that no real export could produce.
+    assert _is_null(retry_row["reasoning"])
 
 
 def test_copilot_cli_normalizes_to_standard_schema_and_backs_out_cached_tokens():
@@ -124,3 +129,62 @@ def test_normalized_output_is_consumable_by_refit(tmp_path, normalizer, fixture_
     retried_run = features.loc[features["retry_rate"] > 0]
     assert len(retried_run) == 1
     assert retried_run.iloc[0]["retry_rate"] == pytest.approx(0.5)
+
+
+def test_python_normalizers_agree_that_output_excludes_reasoning():
+    """Decision D-B. `output` is the BASE output; `reasoning` is separate and
+    never folded into it. The three Python normalizers disagreed: claude-code
+    reported output_tokens (which INCLUDES thinking) alongside a reasoning
+    breakout read from a field Anthropic does not emit, while copilot-cli
+    subtracted reasoning back out. The engine multiplies output_per_turn by
+    reasoning_multiplier, so an `output` that already includes reasoning
+    double-counts it on every calibrated archetype.
+    """
+    claude = normalize_claude_code(os.path.join(FIXTURES_DIR, "claude_code_sample.jsonl"))
+    # Anthropic cannot separate thinking from output_tokens, so reasoning is
+    # null -- never a fabricated 0, which would assert "this model never
+    # reasons" and let refit fit a degenerate multiplier of exactly 1.0.
+    assert claude["reasoning"].isna().all()
+    assert claude["output"].tolist() == [620, 540, 540, 410, 380]
+
+    copilot = normalize_copilot_cli(os.path.join(FIXTURES_DIR, "copilot_cli_sample.jsonl"))
+    raw = [json.loads(line) for line in open(
+        os.path.join(FIXTURES_DIR, "copilot_cli_sample.jsonl"), encoding="utf-8") if line.strip()]
+    for i, record in enumerate(raw):
+        usage = record["usage"]
+        reasoning = (usage.get("completion_tokens_details") or {}).get("reasoning_tokens") or 0
+        assert copilot.iloc[i]["output"] == usage["completion_tokens"] - reasoning
+
+    vscode = normalize_vscode(os.path.join(FIXTURES_DIR, "vscode_sample.csv"))
+    assert vscode["reasoning"].isna().all()
+
+
+def test_claude_code_ignores_an_injected_thinking_token_count(tmp_path):
+    """`normalize_claude_code` used to read `usage.thinking_tokens`, a field
+    the Anthropic Messages API does not emit. Anything appearing under that
+    name comes from a wrapper, not from the provider, and cannot be trusted
+    as a separable count broken out of `output_tokens`. Reasoning stays null
+    for this source so `reasoning_multiplier` is carried forward rather than
+    fitted to a fabricated constant.
+    """
+    path = tmp_path / "injected.jsonl"
+    path.write_text(json.dumps({
+        "session_id": "run-1",
+        "model": "claude-sonnet-4",
+        "turn_index": 0,
+        "workflow_tag": "demo",
+        "tool_use_count": 1,
+        "usage": {
+            "input_tokens": 100,
+            "cache_creation_input_tokens": 0,
+            "cache_read_input_tokens": 0,
+            "output_tokens": 900,
+            "thinking_tokens": 210,
+        },
+        "created_at": "2026-01-15T10:00:00Z",
+    }) + "\n", encoding="utf-8")
+
+    df = normalize_claude_code(str(path))
+
+    assert _is_null(df.iloc[0]["reasoning"])
+    assert df.iloc[0]["output"] == 900

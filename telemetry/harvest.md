@@ -14,10 +14,21 @@ directory (`telemetry/`). Every CSV must use the **standard schema**:
 | `input_uncached`   | number          | Input tokens for this turn that were neither read from nor written to cache. |
 | `cache_write`      | number or null  | Input tokens newly written to cache this turn.                           |
 | `cache_read`       | number or null  | Input tokens served from cache this turn.                                |
-| `output`           | number          | Output tokens for this turn, including any reasoning tokens.             |
-| `reasoning`        | number or null  | Reasoning/thinking tokens included in `output`, broken out separately.   |
+| `output`           | number          | **Base** output tokens for this turn, **excluding** any reasoning tokens. |
+| `reasoning`        | number or null  | Reasoning/thinking tokens, **in addition to** `output`. Null -- never 0 -- when the source cannot observe them. |
 | `tool_calls_count` | int or null     | Number of tool calls made during this turn.                              |
 | `timestamp`        | ISO-8601 string | When the call completed (used for the 90-day recency window and drift detection). |
+
+> **Reasoning convention (decision D-B).** `output` and `reasoning` are
+> disjoint: the total tokens a turn produced is `output + reasoning`.
+> `engine/simulate.py` treats the fitted `output_per_turn` as the
+> pre-reasoning base and multiplies it by `reasoning_multiplier`, so an
+> `output` column that already included reasoning would bill it twice.
+> When a source cannot separate reasoning from its output total, `reasoning`
+> must be **null**, not `0`. A `0` asserts "this model never reasons", which
+> lets the refit fit `reasoning_multiplier` to a degenerate 1.0 and stamp a
+> data gap as a calibrated fact; a null makes the refit carry the seeded
+> prior forward instead.
 
 You do not need to hand-build this schema. Export each vendor's native logs
 and run them through `telemetry/normalize.py`, which fills in any column a
@@ -37,8 +48,12 @@ and `output_tokens`.
    (null unless this call retried an earlier one), `model`, `turn_index`,
    `workflow_tag` (your archetype label), `tool_use_count`, `usage`
    (`input_tokens`, `cache_creation_input_tokens`,
-   `cache_read_input_tokens`, `output_tokens`, `thinking_tokens`), and
-   `created_at`.
+   `cache_read_input_tokens`, `output_tokens`), and `created_at`.
+
+   The Anthropic Messages API does **not** break thinking tokens out of
+   `output_tokens` and emits no `thinking_tokens` field, so `reasoning` is
+   written as null for this source and `reasoning_multiplier` is carried
+   forward from the archetype's prior rather than fitted.
 2. Run:
    ```sh
    python telemetry/normalize.py \
@@ -57,7 +72,8 @@ Copilot CLI style logs (and any OpenAI-compatible backend) report usage as
 (`prompt_tokens_details.cached_tokens`,
 `completion_tokens_details.reasoning_tokens`) rather than separate figures.
 `normalize.py` backs these subsets out for you so `input_uncached` and
-`output` never double-count cached/reasoning tokens. This source has no
+`output` never double-count cached/reasoning tokens -- `output` is the base
+output, matching decision D-B. This source has no
 "cache write" concept, so `cache_write` is always written as null.
 
 1. Export your Copilot CLI (or OpenAI-compatible) request/response logs as

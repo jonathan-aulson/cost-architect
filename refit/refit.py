@@ -2,7 +2,7 @@
 
 Reads every CSV under ``telemetry/``, groups the call-level rows into runs,
 derives per-run features (turns_per_run, first_turn_input, output_per_turn,
-cache_hit_rate, retry_rate, tool_result_size), fits a distribution per
+reasoning_multiplier, cache_hit_rate, retry_rate, tool_result_size), fits a distribution per
 feature for each archetype using a 90-day recency-weighted window, and writes
 one YAML file per archetype into ``archetypes/``.
 
@@ -14,6 +14,10 @@ Expected telemetry CSV columns::
 
 Each row is one call (turn). ``retry_of`` is empty/NaN for an original turn
 and set to the ``turn_index`` it retries when the row represents a retry.
+
+Reasoning convention (decision D-B): ``output`` is the BASE output and
+EXCLUDES reasoning; ``reasoning`` is a separate figure, and is null (never 0)
+when the source cannot observe it.
 
 This module is a script with side effects (reads telemetry/, writes
 archetypes/), so unlike engine/ it is not a pure function library -- but the
@@ -108,7 +112,16 @@ def derive_run_features(df: pd.DataFrame) -> pd.DataFrame:
     - ``turns_per_run``: count of distinct original turns.
     - ``first_turn_input``: total input (uncached + cache_write + cache_read)
       of the turn_index==0 row.
-    - ``output_per_turn``: mean total output (output + reasoning) per turn.
+    - ``output_per_turn``: mean BASE output per turn, EXCLUDING reasoning
+      (decision D-B). engine/simulate.py treats output_per_turn as the
+      pre-reasoning base and multiplies it by reasoning_multiplier, so
+      fitting this from output + reasoning bills reasoning twice.
+    - ``reasoning_multiplier``: mean of (output + reasoning) / output over
+      turns with base output > 0; 1.0 when no reasoning was reported.
+    - ``zero_output_turns``: count of turns that emitted no base output.
+      Those turns are excluded from BOTH output_per_turn and
+      reasoning_multiplier (see the comment in the loop below), so this
+      column keeps the fact that they happened from being lost.
     - ``cache_hit_rate``: sum(cache_read) / sum(total input) across turns.
     - ``retry_rate``: retry rows / original turns for the run.
     - ``tool_result_size``: each turn's total input already bundles
@@ -129,6 +142,8 @@ def derive_run_features(df: pd.DataFrame) -> pd.DataFrame:
                 "turns_per_run",
                 "first_turn_input",
                 "output_per_turn",
+                "reasoning_multiplier",
+                "zero_output_turns",
                 "cache_hit_rate",
                 "retry_rate",
                 "tool_result_size",
@@ -159,6 +174,8 @@ def derive_run_features(df: pd.DataFrame) -> pd.DataFrame:
                 "turns_per_run",
                 "first_turn_input",
                 "output_per_turn",
+                "reasoning_multiplier",
+                "zero_output_turns",
                 "cache_hit_rate",
                 "retry_rate",
                 "tool_result_size",
@@ -175,11 +192,31 @@ def derive_run_features(df: pd.DataFrame) -> pd.DataFrame:
             continue
 
         inputs = originals["total_input"].to_numpy(dtype=float)
-        outputs = originals["total_output"].to_numpy(dtype=float)
+        # What enters the next turn's context (the engine folds base output
+        # and reasoning together into accumulated_history), so the marginal
+        # below must use it.
+        total_outputs = originals["total_output"].to_numpy(dtype=float)
+        # EXCLUDES reasoning: the engine treats output_per_turn as the
+        # pre-reasoning base and multiplies by reasoning_multiplier.
+        base_outputs = originals["output"].to_numpy(dtype=float)
         turns_per_run = len(originals)
 
         first_turn_input = float(inputs[0])
-        output_per_turn = float(np.mean(outputs))
+
+        # A turn that emitted only reasoning has no base output and an
+        # undefined ratio. It must be excluded from BOTH statistics:
+        # dropping it from the multiplier alone while still averaging its
+        # zero into output_per_turn makes the reconstruction worse, not
+        # better (10.5x understatement vs 8.4x -- spec N3).
+        billable = base_outputs > 0
+        zero_output_turns = int((~billable).sum())
+        if billable.any():
+            output_per_turn = float(np.mean(base_outputs[billable]))
+            ratios = total_outputs[billable] / base_outputs[billable]
+            reasoning_multiplier = float(np.mean(np.maximum(ratios, 1.0)))
+        else:
+            output_per_turn = 0.0
+            reasoning_multiplier = 1.0
 
         total_input_sum = float(inputs.sum())
         cache_hit_rate = float(originals["cache_read"].sum() / total_input_sum) if total_input_sum > 0 else 0.0
@@ -188,7 +225,7 @@ def derive_run_features(df: pd.DataFrame) -> pd.DataFrame:
         retry_rate = retry_count / turns_per_run if turns_per_run > 0 else 0.0
 
         if turns_per_run >= 2:
-            marginal = np.maximum(inputs[1:] - (inputs[:-1] + outputs[:-1]), 0.0)
+            marginal = np.maximum(inputs[1:] - (inputs[:-1] + total_outputs[:-1]), 0.0)
             tool_result_size = float(np.mean(marginal))
         else:
             tool_result_size = first_turn_input
@@ -202,6 +239,8 @@ def derive_run_features(df: pd.DataFrame) -> pd.DataFrame:
                 "turns_per_run": turns_per_run,
                 "first_turn_input": first_turn_input,
                 "output_per_turn": output_per_turn,
+                "reasoning_multiplier": reasoning_multiplier,
+                "zero_output_turns": zero_output_turns,
                 "cache_hit_rate": min(max(cache_hit_rate, 0.0), 1.0),
                 "retry_rate": min(max(retry_rate, 0.0), 1.0),
                 "tool_result_size": tool_result_size,
@@ -273,6 +312,42 @@ def fit_beta(values: np.ndarray, weights: np.ndarray) -> dict[str, float]:
     return {"dist": "beta", "a": float(a), "b": float(b)}
 
 
+# Fallback support band for reasoning_multiplier when no prior is on disk.
+# Matches the band every shipped archetypes/*.yaml uses.
+DEFAULT_REASONING_BAND = (1.0, 3.0)
+
+
+def fit_beta_scaled(values: np.ndarray, weights: np.ndarray, low: float, high: float) -> dict[str, float]:
+    """Weighted moment fit of a Beta distribution on the band ``[low, high]``.
+
+    ``low``/``high`` are POSITIONAL, and this fitter is deliberately NOT
+    registered in FEATURE_FITTERS: that table dispatches as
+    ``fitter(values, weights)``, so a fitter needing a band cannot live there
+    (spec N7). ``refit_archetype`` calls this one explicitly.
+
+    The band is taken from the EXISTING PRIOR, never from the sample. An
+    ``observed_max * 1.05`` upper bound is not a statistic (spec R17): it
+    grows with n, so the fitted support drifts upward on every refit of a
+    stationary process; it is outlier-driven; it truncates the tail, so the
+    engine can never sample above what has already been seen; and it makes
+    upward drift invisible to the KS test by construction, because a
+    ``high`` refit from older data alone saturates the CDF at 1.0 for any
+    recent value above the older maximum.
+    """
+    span = float(high) - float(low)
+    if span <= 0:
+        raise ValueError(f"fit_beta_scaled needs high > low, got low={low!r} high={high!r}")
+    scaled = np.clip((np.asarray(values, dtype=float) - float(low)) / span, 0.0, 1.0)
+    spec = fit_beta(scaled, weights)
+    return {
+        "dist": "beta_scaled",
+        "a": spec["a"],
+        "b": spec["b"],
+        "low": float(low),
+        "high": float(high),
+    }
+
+
 # Maps a run-feature column name to (fitter, output feature key).
 FEATURE_FITTERS = {
     "turns_per_run": fit_negbinom,
@@ -292,6 +367,11 @@ def _distribution_cdf(spec: Mapping[str, Any]):
         return lambda x: stats.nbinom.cdf(x, n=spec["r"], p=spec["p"])
     if dist == "beta":
         return lambda x: stats.beta.cdf(x, a=spec["a"], b=spec["b"])
+    if dist == "beta_scaled":
+        low, high = float(spec["low"]), float(spec["high"])
+        return lambda x: stats.beta.cdf(
+            (np.asarray(x, dtype=float) - low) / (high - low), a=spec["a"], b=spec["b"]
+        )
     raise ValueError(f"Unsupported distribution for KS test: {dist!r}")
 
 
@@ -338,6 +418,16 @@ def _load_existing_fitted(archetypes_dir: str, archetype: str) -> dict[str, Any]
     return existing.get("fitted") if existing else None
 
 
+def _reasoning_band(existing_fitted: Mapping[str, Any] | None) -> tuple[float, float]:
+    """Support band for the reasoning_multiplier fit, taken from the prior."""
+    spec = (existing_fitted or {}).get("reasoning_multiplier") or {}
+    low = spec.get("low", DEFAULT_REASONING_BAND[0])
+    high = spec.get("high", DEFAULT_REASONING_BAND[1])
+    if not (isinstance(low, (int, float)) and isinstance(high, (int, float))) or high <= low:
+        return DEFAULT_REASONING_BAND
+    return float(low), float(high)
+
+
 def refit_archetype(
     archetype: str,
     run_features: pd.DataFrame,
@@ -348,9 +438,10 @@ def refit_archetype(
     sample_size = len(run_features)
     scope_tags = sorted(run_features["model_id"].dropna().unique().tolist())
 
+    existing = _load_existing_fitted(archetypes_dir, archetype)
+
     if sample_size < SAMPLE_SIZE_FLOOR:
         provenance = "seeded"
-        existing = _load_existing_fitted(archetypes_dir, archetype)
         fitted = existing if existing is not None else dict(DEFAULT_SEED_FITTED)
         drift = False
     else:
@@ -360,6 +451,15 @@ def refit_archetype(
             feature: fitter(run_features[feature].to_numpy(dtype=float), weights)
             for feature, fitter in FEATURE_FITTERS.items()
         }
+        # reasoning_multiplier is fitted outside FEATURE_FITTERS because its
+        # fitter needs a support band, which FEATURE_FITTERS' dispatch
+        # signature cannot carry (spec N7). The band comes from the existing
+        # prior so calibration cannot narrow the support -- see
+        # fit_beta_scaled's docstring.
+        low, high = _reasoning_band(existing)
+        fitted["reasoning_multiplier"] = fit_beta_scaled(
+            run_features["reasoning_multiplier"].to_numpy(dtype=float), weights, low, high
+        )
         drift = _check_drift(run_features, fitted, now)
 
     return {
