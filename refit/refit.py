@@ -35,6 +35,7 @@ from typing import Any, Mapping
 
 import numpy as np
 import pandas as pd
+import ruamel.yaml
 import yaml
 from scipy import stats
 
@@ -312,6 +313,16 @@ def fit_beta(values: np.ndarray, weights: np.ndarray) -> dict[str, float]:
     return {"dist": "beta", "a": float(a), "b": float(b)}
 
 
+# Top-level archetype keys that are hand-authored knowledge, not fit output.
+# A calibration cycle must never overwrite one that already exists on disk.
+# `scope_tags` is here because the shipped archetypes curate it
+# (['agentic', 'coding', 'repo-size:medium', 'model:claude-sonnet-4']) and the
+# refit used to replace it with the bare observed model list, so an archetype
+# lost its routing guidance at exactly the moment it earned enough data to be
+# trusted (spec F2). The observed model list is written to `observed_models`
+# instead.
+PRESERVED_KEYS = frozenset({"scope_tags", "routing_assumption"})
+
 # Fallback support band for reasoning_multiplier when no prior is on disk.
 # Matches the band every shipped archetypes/*.yaml uses.
 DEFAULT_REASONING_BAND = (1.0, 3.0)
@@ -409,13 +420,53 @@ def _check_drift(run_features: pd.DataFrame, fitted: Mapping[str, Mapping[str, A
     return False
 
 
-def _load_existing_fitted(archetypes_dir: str, archetype: str) -> dict[str, Any] | None:
+def _round_trip_yaml() -> ruamel.yaml.YAML:
+    """A ruamel round-trip loader/dumper.
+
+    `yaml.safe_dump` destroys every comment in an archetype file (measured:
+    6 comment lines -> 0 on the first calibration of
+    `agentic_coding_medium_repo`). Those comments are the only place the
+    provenance of the seeded priors is recorded, so losing them loses the
+    reason anyone should believe the numbers.
+    """
+    y = ruamel.yaml.YAML()
+    y.preserve_quotes = True
+    y.indent(mapping=2, sequence=2, offset=2)
+    return y
+
+
+def _load_existing_doc(archetypes_dir: str, archetype: str):
+    """Load an archetype YAML in round-trip mode, or None if absent.
+
+    The returned document carries its comments and formatting, so the writer
+    can MUTATE IT IN PLACE and keep everything the refit did not touch.
+    """
     path = os.path.join(archetypes_dir, f"{archetype}.yaml")
     if not os.path.exists(path):
         return None
     with open(path, "r", encoding="utf-8") as f:
-        existing = yaml.safe_load(f)
-    return existing.get("fitted") if existing else None
+        return _round_trip_yaml().load(f)
+
+
+def _plain(value: Any) -> Any:
+    """Deep-convert ruamel containers to plain dict/list/scalars.
+
+    Record values are handed to callers and to `yaml.safe_dump` in the
+    dry-run path, neither of which should see a ruamel CommentedMap.
+    """
+    if isinstance(value, Mapping):
+        return {k: _plain(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_plain(v) for v in value]
+    return value
+
+
+def _load_existing_fitted(archetypes_dir: str, archetype: str) -> dict[str, Any] | None:
+    existing = _load_existing_doc(archetypes_dir, archetype)
+    if not existing:
+        return None
+    fitted = existing.get("fitted")
+    return _plain(fitted) if fitted is not None else None
 
 
 def _reasoning_band(existing_fitted: Mapping[str, Any] | None) -> tuple[float, float]:
@@ -434,15 +485,26 @@ def refit_archetype(
     archetypes_dir: str,
     now: pd.Timestamp,
 ) -> dict[str, Any]:
-    """Produce the YAML-ready record for a single archetype."""
-    sample_size = len(run_features)
-    scope_tags = sorted(run_features["model_id"].dropna().unique().tolist())
+    """Produce the YAML-ready record for a single archetype.
 
-    existing = _load_existing_fitted(archetypes_dir, archetype)
+    The record is MERGED into any existing archetype document rather than
+    replacing it: fitted keys the current cycle did not produce are carried
+    forward from the prior and reported in ``carried_forward``, and
+    hand-authored top-level keys (``PRESERVED_KEYS``) are left alone.
+    """
+    sample_size = len(run_features)
+    observed_models = sorted(run_features["model_id"].dropna().unique().tolist())
+
+    existing_doc = _load_existing_doc(archetypes_dir, archetype)
+    existing = _plain(existing_doc.get("fitted")) if existing_doc and existing_doc.get("fitted") else None
+    existing_tags = _plain(existing_doc.get("scope_tags")) if existing_doc else None
+    scope_tags = existing_tags if existing_tags else observed_models
 
     if sample_size < SAMPLE_SIZE_FLOOR:
         provenance = "seeded"
         fitted = existing if existing is not None else dict(DEFAULT_SEED_FITTED)
+        # Nothing was fitted this cycle, so every parameter is a prior.
+        carried_forward = sorted(fitted)
         drift = False
     else:
         provenance = "calibrated"
@@ -460,17 +522,49 @@ def refit_archetype(
         fitted["reasoning_multiplier"] = fit_beta_scaled(
             run_features["reasoning_multiplier"].to_numpy(dtype=float), weights, low, high
         )
+        # Merge onto the prior instead of replacing it: a key the prior
+        # carried but this cycle did not fit (e.g. a hand-authored
+        # distribution with no fitter) survives, and is reported so nobody
+        # mistakes a carried-forward prior for a fresh measurement.
+        newly_fitted = fitted
+        carried_forward = sorted(k for k in (existing or {}) if k not in newly_fitted)
+        fitted = {**(existing or {}), **newly_fitted}
         drift = _check_drift(run_features, fitted, now)
 
     return {
         "archetype": archetype,
         "scope_tags": scope_tags,
+        "observed_models": observed_models,
         "sample_size": sample_size,
         "provenance": provenance,
         "fitted": fitted,
+        "carried_forward": carried_forward,
         "last_refit": now.isoformat(),
         "drift": drift,
     }
+
+
+def _write_archetype(archetypes_dir: str, archetype: str, record: Mapping[str, Any]) -> None:
+    """Merge ``record`` into the archetype's YAML document, in place.
+
+    The existing document is loaded in ruamel round-trip mode and MUTATED,
+    so comments, key order, block scalars, and any key the record does not
+    mention all survive. Keys in PRESERVED_KEYS that already exist are left
+    untouched -- they are hand-authored knowledge, not fit output.
+    """
+    path = os.path.join(archetypes_dir, f"{archetype}.yaml")
+    yaml_rt = _round_trip_yaml()
+    doc = _load_existing_doc(archetypes_dir, archetype)
+    if doc is None:
+        doc = ruamel.yaml.comments.CommentedMap()
+
+    for key, value in record.items():
+        if key in PRESERVED_KEYS and key in doc and doc[key]:
+            continue
+        doc[key] = value
+
+    with open(path, "w", encoding="utf-8") as f:
+        yaml_rt.dump(doc, f)
 
 
 def run_refit(
@@ -507,9 +601,7 @@ def run_refit(
     else:
         os.makedirs(archetypes_dir, exist_ok=True)
         for archetype, record in records.items():
-            path = os.path.join(archetypes_dir, f"{archetype}.yaml")
-            with open(path, "w", encoding="utf-8") as f:
-                yaml.safe_dump(record, f, sort_keys=False)
+            _write_archetype(archetypes_dir, archetype, record)
 
     return records
 

@@ -5,6 +5,8 @@ here touches the real telemetry/ or archetypes/ directories.
 """
 
 import math
+import os
+import shutil
 
 import numpy as np
 import pandas as pd
@@ -19,6 +21,8 @@ from refit.refit import (
     load_telemetry,
     run_refit,
 )
+
+REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 BASE_COLUMNS = [
     "run_id",
@@ -634,3 +638,111 @@ def test_calibrated_archetype_fits_reasoning_multiplier_from_the_prior_band(tmp_
     # archetypes/*.yaml use.
     assert fitted["reasoning_multiplier"]["low"] == 1.0
     assert fitted["reasoning_multiplier"]["high"] == 3.0
+
+
+# --- B3: merge into archetypes, never destroy hand-authored knowledge ------
+
+
+def _comment_lines(path):
+    with open(path, encoding="utf-8") as f:
+        return [line for line in f if line.lstrip().startswith("#")]
+
+
+def test_calibration_preserves_comments_and_curated_knowledge(tmp_path):
+    """Spec F2/R15. `yaml.safe_dump` erased every comment on first
+    calibration (6 -> 0) and replaced the curated scope_tags with the observed
+    model list, so the moment an archetype earned enough data to be trusted it
+    lost its routing guidance and the provenance of its seeded numbers.
+    """
+    telemetry_dir = tmp_path / "telemetry"
+    archetypes_dir = tmp_path / "archetypes"
+    telemetry_dir.mkdir()
+    archetypes_dir.mkdir()
+    now = pd.Timestamp("2026-01-01T00:00:00Z")
+    rng = np.random.default_rng(51)
+
+    shipped = os.path.join(REPO_ROOT, "archetypes", "agentic_coding_medium_repo.yaml")
+    target = archetypes_dir / "agentic_coding_medium_repo.yaml"
+    shutil.copyfile(shipped, target)
+
+    before_comments = _comment_lines(target)
+    assert len(before_comments) == 6
+    before_doc = yaml.safe_load(target.read_text(encoding="utf-8"))
+
+    _write_runs_csv(
+        telemetry_dir, "big.csv", "agentic_coding_medium_repo", "model-x", rng, now, count=45
+    )
+    records = run_refit(str(telemetry_dir), str(archetypes_dir), dry_run=False, now=now)
+
+    assert records["agentic_coding_medium_repo"]["provenance"] == "calibrated"
+
+    after_comments = _comment_lines(target)
+    assert len(after_comments) == 6, f"comments destroyed: {len(before_comments)} -> {len(after_comments)}"
+    assert after_comments == before_comments
+
+    after_doc = yaml.safe_load(target.read_text(encoding="utf-8"))
+    assert after_doc["routing_assumption"] == before_doc["routing_assumption"]
+    assert after_doc["scope_tags"] == before_doc["scope_tags"]
+    # The observed model list goes somewhere of its own instead of
+    # overwriting the curated tags.
+    assert after_doc["observed_models"] == ["model-x"]
+    # The fit really did happen.
+    assert after_doc["fitted"]["first_turn_input"] != before_doc["fitted"]["first_turn_input"]
+
+
+def test_unfitted_prior_keys_are_carried_forward(tmp_path):
+    telemetry_dir = tmp_path / "telemetry"
+    archetypes_dir = tmp_path / "archetypes"
+    telemetry_dir.mkdir()
+    archetypes_dir.mkdir()
+    now = pd.Timestamp("2026-01-01T00:00:00Z")
+    rng = np.random.default_rng(52)
+
+    prior = {
+        "archetype": "carry_archetype",
+        "scope_tags": ["curated-tag"],
+        "sample_size": 0,
+        "provenance": "seeded",
+        "fitted": {
+            "turns_per_run": {"dist": "negbinom", "r": 4, "p": 0.4},
+            "hand_authored_extra": {"dist": "lognormal", "mu": 1.0, "sigma": 0.1},
+        },
+        "last_refit": "2020-01-01T00:00:00+00:00",
+        "drift": False,
+    }
+    path = archetypes_dir / "carry_archetype.yaml"
+    with open(path, "w") as f:
+        yaml.safe_dump(prior, f, sort_keys=False)
+
+    _write_runs_csv(telemetry_dir, "big.csv", "carry_archetype", "model-x", rng, now, count=45)
+    records = run_refit(str(telemetry_dir), str(archetypes_dir), dry_run=False, now=now)
+
+    record = records["carry_archetype"]
+    assert record["provenance"] == "calibrated"
+    assert "hand_authored_extra" in record["carried_forward"]
+    assert record["fitted"]["hand_authored_extra"] == prior["fitted"]["hand_authored_extra"]
+    # A key that WAS refitted is not reported as carried forward.
+    assert "turns_per_run" not in record["carried_forward"]
+
+    written = yaml.safe_load(path.read_text(encoding="utf-8"))
+    assert written["fitted"]["hand_authored_extra"] == prior["fitted"]["hand_authored_extra"]
+    assert written["scope_tags"] == ["curated-tag"]
+    assert written["observed_models"] == ["model-x"]
+
+
+def test_new_archetype_without_a_prior_gets_tags_from_observed_models(tmp_path):
+    telemetry_dir = tmp_path / "telemetry"
+    archetypes_dir = tmp_path / "archetypes"
+    telemetry_dir.mkdir()
+    archetypes_dir.mkdir()
+    now = pd.Timestamp("2026-01-01T00:00:00Z")
+    rng = np.random.default_rng(53)
+
+    _write_runs_csv(telemetry_dir, "big.csv", "fresh_archetype", "model-x", rng, now, count=45)
+    records = run_refit(str(telemetry_dir), str(archetypes_dir), dry_run=False, now=now)
+
+    record = records["fresh_archetype"]
+    assert record["scope_tags"] == ["model-x"]
+    assert record["observed_models"] == ["model-x"]
+    written = yaml.safe_load((archetypes_dir / "fresh_archetype.yaml").read_text(encoding="utf-8"))
+    assert written["observed_models"] == ["model-x"]
