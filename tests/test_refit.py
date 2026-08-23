@@ -1266,3 +1266,70 @@ def test_duplicate_rows_do_not_inflate_turns_per_run(tmp_path):
 
     assert len(features) == 1
     assert features.iloc[0]["turns_per_run"] == 3
+
+
+# --- --dry-run must survive an archetype that already has a file on disk ---
+
+
+def test_dry_run_prints_a_record_merged_from_an_existing_yaml_prior(tmp_path, capsys):
+    """`refit.py --dry-run` on the NORMAL case: a prior already on disk.
+
+    `_load_existing_doc` reads with ruamel in round-trip mode, so every float
+    in the prior arrives as `ruamel.yaml.scalarfloat.ScalarFloat` and every
+    string as a ruamel `ScalarString`. `_plain` deep-converted ruamel
+    CONTAINERS but returned scalars untouched, so those subclasses leaked into
+    the record -- and the dry-run path's `yaml.safe_dump` dispatches on the
+    EXACT type, falling through to `represent_undefined`:
+
+        yaml.representer.RepresenterError: ('cannot represent an object', 1.0)
+
+    Every shipped archetype carries `reasoning_multiplier.low: 1.0`, and the
+    Anthropic feed can never observe reasoning, so that value is carried
+    forward on the very first real refit. That makes `--dry-run` -- the
+    command an operator runs to preview a calibration before trusting it --
+    the first command to crash. The existing dry-run test missed it because it
+    runs against an EMPTY archetypes dir, where the fallback prior is made of
+    plain Python floats.
+    """
+    telemetry_dir = tmp_path / "telemetry"
+    archetypes_dir = tmp_path / "archetypes"
+    telemetry_dir.mkdir()
+    archetypes_dir.mkdir()
+    now = pd.Timestamp("2026-01-01T00:00:00Z")
+    rng = np.random.default_rng(909)
+
+    prior = {
+        "archetype": "prior_archetype",
+        "scope_tags": ["agentic", "coding"],
+        "provenance": "seeded",
+        "fitted": {
+            "reasoning_multiplier": {
+                "dist": "beta_scaled", "a": 2, "b": 5, "low": 1.0, "high": 3.0,
+            },
+        },
+    }
+    with open(archetypes_dir / "prior_archetype.yaml", "w", encoding="utf-8") as f:
+        yaml.safe_dump(prior, f, sort_keys=False)
+
+    # reasoning=False: the feed cannot observe reasoning, so the band above is
+    # carried forward rather than refitted.
+    _write_runs_csv(
+        telemetry_dir, "large.csv", "prior_archetype", "model-x", rng, now,
+        count=40, reasoning=False,
+    )
+
+    records = _refit_records(tmp_path, telemetry_dir, archetypes_dir, dry_run=True, now=now)
+
+    record = records["prior_archetype"]
+    assert "reasoning_multiplier" in record["carried_forward"]
+    # Plain Python types, not ruamel subclasses -- this is what safe_dump and
+    # every JSON consumer of the record actually require.
+    band = record["fitted"]["reasoning_multiplier"]
+    assert type(band["low"]) is float
+    assert type(band["high"]) is float
+    assert type(band["dist"]) is str
+    assert all(type(tag) is str for tag in record["scope_tags"])
+
+    captured = capsys.readouterr()
+    assert "prior_archetype" in captured.out
+    assert "reasoning_multiplier" in captured.out

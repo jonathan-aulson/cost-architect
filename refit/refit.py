@@ -582,15 +582,36 @@ def _load_existing_doc(archetypes_dir: str, archetype: str):
 
 
 def _plain(value: Any) -> Any:
-    """Deep-convert ruamel containers to plain dict/list/scalars.
+    """Deep-convert ruamel containers AND ruamel scalars to plain Python.
 
     Record values are handed to callers and to `yaml.safe_dump` in the
-    dry-run path, neither of which should see a ruamel CommentedMap.
+    dry-run path, neither of which should see a ruamel type.
+
+    The scalar half matters as much as the container half. Round-trip mode
+    loads `1.0` as `ruamel.yaml.scalarfloat.ScalarFloat` and `agentic` as a
+    ruamel `ScalarString` so it can reproduce the original formatting, and
+    `yaml.safe_dump` dispatches on the EXACT type: a subclass of `float`
+    falls through to `represent_undefined` and raises
+    `RepresenterError: ('cannot represent an object', 1.0)`. Every shipped
+    archetype carries `reasoning_multiplier.low: 1.0`, and the primary
+    production feed cannot observe reasoning, so that value is carried
+    forward on the first real refit -- which made `refit.py --dry-run` crash
+    on exactly the run an operator uses to preview a calibration.
+
+    `bool` is checked before `int` because `bool` is a subclass of `int`.
     """
     if isinstance(value, Mapping):
-        return {k: _plain(v) for k, v in value.items()}
+        return {_plain(k): _plain(v) for k, v in value.items()}
     if isinstance(value, (list, tuple)):
         return [_plain(v) for v in value]
+    if isinstance(value, bool):
+        return bool(value)
+    if isinstance(value, int):
+        return int(value)
+    if isinstance(value, float):
+        return float(value)
+    if isinstance(value, str):
+        return str(value)
     return value
 
 
