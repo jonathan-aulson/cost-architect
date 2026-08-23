@@ -11,6 +11,7 @@ import pandas as pd
 import pytest
 import yaml
 
+import refit.refit as refit_module
 from refit.refit import (
     DEFAULT_SEED_FITTED,
     SAMPLE_SIZE_FLOOR,
@@ -420,3 +421,56 @@ def test_dry_run_does_not_write_files(tmp_path, capsys):
     captured = capsys.readouterr()
     assert "dry_run_archetype" in captured.out
     assert "dry-run, not written" in captured.out
+
+
+# --- B1: fit_beta must never crash on a degenerate (constant) rate ---------
+#
+# retry_rate is identically 0.0 for every harvested run today (the gateway
+# hardcodes retry_of: null), so the nightly refit hits this path on its very
+# first real dataset.
+
+
+def test_fit_beta_survives_a_constant_rate():
+    values = np.full(50, 0.5)
+    weights = np.ones(50)
+
+    spec = refit_module.fit_beta(values, weights)
+
+    assert spec["dist"] == "beta"
+    assert math.isfinite(spec["a"]) and math.isfinite(spec["b"])
+    assert spec["a"] > 0 and spec["b"] > 0
+    assert spec["a"] + spec["b"] <= refit_module.MAX_BETA_CONCENTRATION + 1e-6
+    # A constant 0.5 has zero variance, so the fit collapses onto the mean at
+    # the concentration ceiling: a == b == MAX_BETA_CONCENTRATION / 2.
+    assert spec["a"] == pytest.approx(500.0)
+    assert spec["b"] == pytest.approx(500.0)
+
+
+def test_fit_beta_survives_an_all_zero_rate():
+    values = np.zeros(60)
+    weights = np.ones(60)
+
+    spec = refit_module.fit_beta(values, weights)
+
+    assert math.isfinite(spec["a"]) and math.isfinite(spec["b"])
+    assert spec["a"] > 0 and spec["b"] > 0
+    assert spec["a"] + spec["b"] <= refit_module.MAX_BETA_CONCENTRATION + 1e-6
+    assert spec["a"] == pytest.approx(1e-3, abs=1e-9)
+    assert spec["b"] == pytest.approx(999.999, abs=1e-3)
+    # Mean is pinned essentially at zero, not at some fabricated midpoint.
+    assert spec["a"] / (spec["a"] + spec["b"]) < 1e-5
+
+
+def test_fit_beta_still_recovers_a_dispersed_sample():
+    """The clamp must not distort a genuine, well-dispersed fit."""
+    rng = np.random.default_rng(20260823)
+    values = rng.beta(2, 5, size=5000)
+    weights = np.ones(5000)
+
+    spec = refit_module.fit_beta(values, weights)
+
+    fitted_mean = spec["a"] / (spec["a"] + spec["b"])
+    assert fitted_mean == pytest.approx(2 / 7, rel=0.05)
+    assert spec["a"] + spec["b"] < refit_module.MAX_BETA_CONCENTRATION
+    assert math.isfinite(spec["a"]) and math.isfinite(spec["b"])
+    assert spec["a"] > 0 and spec["b"] > 0

@@ -61,6 +61,14 @@ SAMPLE_SIZE_FLOOR = 30
 DRIFT_P_THRESHOLD = 0.05
 # Minimum recent-window sample count needed to bother running a KS test.
 MIN_DRIFT_SAMPLE = 5
+# Ceiling on a fitted Beta's total concentration (a + b). A method-of-moments
+# Beta fit has concentration = mean*(1-mean)/variance - 1, which diverges to
+# infinity as the sample variance goes to zero -- and a zero-variance rate is
+# the NORMAL case for retry_rate, which is identically 0.0 for every source
+# that cannot mark a retry. Without this ceiling the fit either divides by
+# zero or returns absurd parameters (a=2.2e31, b=2.2e37 on an all-zero
+# sample) that no downstream sampler can use.
+MAX_BETA_CONCENTRATION = 1000.0
 
 # Fallback priors used when an archetype has never been calibrated and no
 # existing seeded YAML file is found for it.
@@ -244,15 +252,24 @@ def fit_negbinom(values: np.ndarray, weights: np.ndarray) -> dict[str, float]:
 
 def fit_beta(values: np.ndarray, weights: np.ndarray) -> dict[str, float]:
     """Weighted method-of-moments fit of a Beta distribution to a [0, 1]
-    rate (cache_hit_rate, retry_rate)."""
+    rate (cache_hit_rate, retry_rate).
+
+    The concentration is clamped to MAX_BETA_CONCENTRATION because it
+    explodes as the sample variance approaches zero, and a constant rate is
+    an ordinary input here rather than an edge case.
+    """
     safe_values = np.clip(values, 1e-6, 1 - 1e-6)
     mean, variance = _weighted_mean_var(safe_values, weights)
     max_variance = mean * (1 - mean)
     if variance >= max_variance:
         variance = max_variance * 0.5
-    common = mean * (1 - mean) / variance - 1
-    a = max(mean * common, 1e-3)
-    b = max((1 - mean) * common, 1e-3)
+    if variance <= 0:
+        concentration = MAX_BETA_CONCENTRATION
+    else:
+        concentration = min(max_variance / variance - 1.0, MAX_BETA_CONCENTRATION)
+    concentration = max(concentration, 1e-3)
+    a = max(mean * concentration, 1e-3)
+    b = max((1 - mean) * concentration, 1e-3)
     return {"dist": "beta", "a": float(a), "b": float(b)}
 
 
