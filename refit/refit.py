@@ -197,7 +197,12 @@ def load_telemetry(telemetry_dir: str, now: pd.Timestamp | None = None) -> pd.Da
     if missing:
         raise ValueError(f"Telemetry CSVs are missing required columns: {sorted(missing)}")
 
-    df["timestamp"] = pd.to_datetime(df["timestamp"], utc=True)
+    # format="ISO8601" is required, not cosmetic: without it pandas infers a
+    # single format from the first row, so one CSV mixing whole-second and
+    # sub-second stamps raises ValueError and takes the nightly refit down.
+    # Application Insights emits both, so this is the ordinary shape of the
+    # primary production feed.
+    df["timestamp"] = pd.to_datetime(df["timestamp"], utc=True, format="ISO8601")
     # keep="first": the earliest file in sorted order wins, so the result does
     # not depend on how many times a batch was re-committed.
     df = df.drop_duplicates(subset=list(DEDUPE_KEY), keep="first").reset_index(drop=True)

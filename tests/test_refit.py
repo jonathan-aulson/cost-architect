@@ -1333,3 +1333,30 @@ def test_dry_run_prints_a_record_merged_from_an_existing_yaml_prior(tmp_path, ca
     captured = capsys.readouterr()
     assert "prior_archetype" in captured.out
     assert "reasoning_multiplier" in captured.out
+
+
+def test_load_telemetry_accepts_mixed_iso8601_precision(tmp_path):
+    """Application Insights emits both whole-second and nanosecond timestamps.
+
+    ``pd.to_datetime`` with no ``format`` infers one from the first row, so a
+    single CSV carrying both precisions raises ValueError and takes the whole
+    nightly refit down. This is the ordinary shape of the primary production
+    feed, not an edge case.
+    """
+    rows = []
+    for turn, stamp in enumerate(
+        ["2026-08-20T09:29:47+00:00", "2026-08-20T09:29:47.050359713+00:00"]
+    ):
+        rows.append({
+            "run_id": "r1", "parent_run_id": None, "archetype": "a", "model_id": "m",
+            "turn_index": turn, "retry_of": None, "input_uncached": 100.0,
+            "cache_write": 0.0, "cache_read": 0.0, "output": 10.0, "reasoning": None,
+            "tool_calls_count": 0, "timestamp": stamp,
+        })
+    pd.DataFrame(rows).to_csv(tmp_path / "appinsights_20260820.csv", index=False)
+
+    df = load_telemetry(str(tmp_path), now=pd.Timestamp("2026-08-23", tz="UTC"))
+
+    assert len(df) == 2
+    assert str(df["timestamp"].dt.tz) == "UTC"
+    assert df["timestamp"].is_monotonic_increasing
