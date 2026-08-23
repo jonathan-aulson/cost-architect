@@ -4,6 +4,7 @@ the --dry-run flag. All synthetic telemetry is generated in-test so nothing
 here touches the real telemetry/ or archetypes/ directories.
 """
 
+import glob
 import math
 import os
 import shutil
@@ -24,6 +25,28 @@ from refit.refit import (
 )
 
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+def _refit_records(tmp_path, telemetry_dir, archetypes_dir, *, dry_run=False, now):
+    """Run a refit with an IDENTITY project -> archetype map.
+
+    Every test below this line uses a synthetic tag (`busy_archetype`,
+    `stable_archetype`, ...) that names no shipped archetype file, so after
+    B6 each one would be reported as an unmapped project and calibrate
+    nothing. An identity map -- every observed tag mapped to itself -- keeps
+    them testing the fitting behaviour they were written to test, rather than
+    accidentally testing the tag resolver.
+    """
+    tags = set()
+    for csv_path in sorted(glob.glob(os.path.join(str(telemetry_dir), "*.csv"))):
+        column = pd.read_csv(csv_path)["archetype"].dropna().unique().tolist()
+        tags.update(str(tag) for tag in column)
+    map_path = _write_map(tmp_path, {tag: tag for tag in sorted(tags)}, name="identity_map.yaml")
+    result = run_refit(
+        str(telemetry_dir), str(archetypes_dir), dry_run=dry_run, now=now,
+        archetype_map_path=map_path,
+    )
+    return result["records"]
+
 
 BASE_COLUMNS = [
     "run_id",
@@ -286,7 +309,7 @@ def test_sample_below_floor_is_seeded_and_keeps_existing_params(tmp_path):
             f,
         )
 
-    records = run_refit(str(telemetry_dir), str(archetypes_dir), dry_run=False, now=now)
+    records = _refit_records(tmp_path, telemetry_dir, archetypes_dir, dry_run=False, now=now)
 
     record = records["sparse_archetype"]
     assert record["provenance"] == "seeded"
@@ -309,7 +332,7 @@ def test_sample_below_floor_without_existing_file_uses_default_seed(tmp_path):
 
     _write_runs_csv(telemetry_dir, "small.csv", "brand_new_archetype", "model-x", rng, now, count=5)
 
-    records = run_refit(str(telemetry_dir), str(archetypes_dir), dry_run=False, now=now)
+    records = _refit_records(tmp_path, telemetry_dir, archetypes_dir, dry_run=False, now=now)
 
     record = records["brand_new_archetype"]
     assert record["provenance"] == "seeded"
@@ -327,7 +350,7 @@ def test_sample_at_or_above_floor_is_calibrated_with_reasonable_fits(tmp_path):
 
     _write_runs_csv(telemetry_dir, "large.csv", "busy_archetype", "model-x", rng, now, count=60)
 
-    records = run_refit(str(telemetry_dir), str(archetypes_dir), dry_run=False, now=now)
+    records = _refit_records(tmp_path, telemetry_dir, archetypes_dir, dry_run=False, now=now)
 
     record = records["busy_archetype"]
     assert record["provenance"] == "calibrated"
@@ -366,7 +389,7 @@ def test_recency_window_excludes_runs_older_than_90_days(tmp_path):
     _write_runs_csv(telemetry_dir, "recent.csv", "windowed_archetype", "model-x", rng, now, count=35, days_ago=10)
     _write_runs_csv(telemetry_dir, "old.csv", "windowed_archetype", "model-x", rng, now, count=50, days_ago=200)
 
-    records = run_refit(str(telemetry_dir), str(archetypes_dir), dry_run=False, now=now)
+    records = _refit_records(tmp_path, telemetry_dir, archetypes_dir, dry_run=False, now=now)
 
     record = records["windowed_archetype"]
     # Only the 35 recent runs should count; the 50 stale runs are excluded.
@@ -404,7 +427,7 @@ def test_drift_flagged_when_recent_window_diverges(tmp_path):
         )
     pd.DataFrame(recent_rows)[BASE_COLUMNS].to_csv(telemetry_dir / "recent.csv", index=False)
 
-    records = run_refit(str(telemetry_dir), str(archetypes_dir), dry_run=False, now=now)
+    records = _refit_records(tmp_path, telemetry_dir, archetypes_dir, dry_run=False, now=now)
 
     record = records["drifting_archetype"]
     assert record["provenance"] == "calibrated"
@@ -423,7 +446,7 @@ def test_stable_archetype_has_no_drift(tmp_path):
     _write_runs_csv(telemetry_dir, "history.csv", "stable_archetype", "model-x", rng, now, count=40, days_ago=70)
     _write_runs_csv(telemetry_dir, "recent.csv", "stable_archetype", "model-x", rng, now, count=20, days_ago=2)
 
-    records = run_refit(str(telemetry_dir), str(archetypes_dir), dry_run=False, now=now)
+    records = _refit_records(tmp_path, telemetry_dir, archetypes_dir, dry_run=False, now=now)
 
     record = records["stable_archetype"]
     assert record["provenance"] == "calibrated"
@@ -440,7 +463,7 @@ def test_dry_run_does_not_write_files(tmp_path, capsys):
 
     _write_runs_csv(telemetry_dir, "large.csv", "dry_run_archetype", "model-x", rng, now, count=40)
 
-    records = run_refit(str(telemetry_dir), str(archetypes_dir), dry_run=True, now=now)
+    records = _refit_records(tmp_path, telemetry_dir, archetypes_dir, dry_run=True, now=now)
 
     assert "dry_run_archetype" in records
     assert list(archetypes_dir.iterdir()) == []
@@ -650,7 +673,7 @@ def test_calibrated_archetype_fits_reasoning_multiplier_from_the_prior_band(tmp_
         count=45, reasoning=True,
     )
 
-    records = run_refit(str(telemetry_dir), str(archetypes_dir), dry_run=False, now=now)
+    records = _refit_records(tmp_path, telemetry_dir, archetypes_dir, dry_run=False, now=now)
     fitted = records["reasoning_archetype"]["fitted"]
 
     assert fitted["reasoning_multiplier"]["dist"] == "beta_scaled"
@@ -692,7 +715,7 @@ def test_calibration_preserves_comments_and_curated_knowledge(tmp_path):
     _write_runs_csv(
         telemetry_dir, "big.csv", "agentic_coding_medium_repo", "model-x", rng, now, count=45
     )
-    records = run_refit(str(telemetry_dir), str(archetypes_dir), dry_run=False, now=now)
+    records = _refit_records(tmp_path, telemetry_dir, archetypes_dir, dry_run=False, now=now)
 
     assert records["agentic_coding_medium_repo"]["provenance"] == "calibrated"
 
@@ -735,7 +758,7 @@ def test_unfitted_prior_keys_are_carried_forward(tmp_path):
         yaml.safe_dump(prior, f, sort_keys=False)
 
     _write_runs_csv(telemetry_dir, "big.csv", "carry_archetype", "model-x", rng, now, count=45)
-    records = run_refit(str(telemetry_dir), str(archetypes_dir), dry_run=False, now=now)
+    records = _refit_records(tmp_path, telemetry_dir, archetypes_dir, dry_run=False, now=now)
 
     record = records["carry_archetype"]
     assert record["provenance"] == "calibrated"
@@ -759,7 +782,7 @@ def test_new_archetype_without_a_prior_gets_tags_from_observed_models(tmp_path):
     rng = np.random.default_rng(53)
 
     _write_runs_csv(telemetry_dir, "big.csv", "fresh_archetype", "model-x", rng, now, count=45)
-    records = run_refit(str(telemetry_dir), str(archetypes_dir), dry_run=False, now=now)
+    records = _refit_records(tmp_path, telemetry_dir, archetypes_dir, dry_run=False, now=now)
 
     record = records["fresh_archetype"]
     assert record["scope_tags"] == ["model-x"]
@@ -791,7 +814,7 @@ def _calibrate(tmp_path, name, rng, *, retries, reasoning, count=45, prior=None)
         telemetry_dir, f"{name}.csv", name, "model-x", rng, now,
         count=count, retries=retries, reasoning=reasoning,
     )
-    records = run_refit(str(telemetry_dir), str(archetypes_dir), dry_run=False, now=now)
+    records = _refit_records(tmp_path, telemetry_dir, archetypes_dir, dry_run=False, now=now)
     return records[name]
 
 
@@ -878,7 +901,7 @@ def test_unobservable_feature_is_reported_as_carried_forward(tmp_path):
     assert not _feature_is_observable("retry_rate", run_features)
     assert not _feature_is_observable("reasoning_multiplier", run_features)
 
-    record = run_refit(str(telemetry_dir), str(archetypes_dir), dry_run=False, now=now)["flat_archetype"]
+    record = _refit_records(tmp_path, telemetry_dir, archetypes_dir, dry_run=False, now=now)["flat_archetype"]
     assert record["provenance"] == "calibrated"
     assert set(record["carried_forward"]) >= {"retry_rate", "reasoning_multiplier"}
 
@@ -967,3 +990,189 @@ def test_drift_needs_enough_samples_on_both_sides():
 
     enough = _drift_frame(np.random.default_rng(9), 45, 25, now, shift_sigmas=4.0)
     assert refit_module._check_drift(enough, frozenset(), now) is True
+
+
+# --- B6: map project tags to archetypes (decision D-C) --------------------
+#
+# Spec R3. Real telemetry's `archetype` column holds PROJECT names, taken from
+# the gateway's `[TRACE_META] project=` marker. Grouping on it wrote
+# `archetypes/billing.yaml` and never calibrated a shipped archetype, while
+# rows with no tag at all were silently dropped by .dropna() and the nightly
+# Action reported changed=false while doing nothing.
+
+
+def _write_map(tmp_path, mapping, name="archetype_map.yaml"):
+    path = tmp_path / name
+    with open(path, "w", encoding="utf-8") as f:
+        yaml.safe_dump({"version": 1, "projects": dict(mapping)}, f, sort_keys=False)
+    return str(path)
+
+
+def test_mapped_project_tag_calibrates_the_mapped_archetype(tmp_path):
+    telemetry_dir = tmp_path / "telemetry"
+    archetypes_dir = tmp_path / "archetypes"
+    telemetry_dir.mkdir()
+    archetypes_dir.mkdir()
+    now = pd.Timestamp("2026-01-01T00:00:00Z")
+    rng = np.random.default_rng(81)
+
+    shutil.copyfile(
+        os.path.join(REPO_ROOT, "archetypes", "agentic_coding_medium_repo.yaml"),
+        archetypes_dir / "agentic_coding_medium_repo.yaml",
+    )
+    map_path = _write_map(tmp_path, {"billing": "agentic_coding_medium_repo"})
+    _write_runs_csv(telemetry_dir, "t.csv", "billing", "model-x", rng, now, count=45)
+
+    result = run_refit(
+        str(telemetry_dir), str(archetypes_dir), dry_run=False, now=now,
+        archetype_map_path=map_path,
+    )
+
+    assert set(result["records"]) == {"agentic_coding_medium_repo"}
+    assert result["records"]["agentic_coding_medium_repo"]["provenance"] == "calibrated"
+    assert result["unmapped"] == {}
+    assert result["untagged_runs"] == 0
+    assert not (archetypes_dir / "billing.yaml").exists()
+
+
+def test_unmapped_tag_is_reported_loudly_and_writes_no_file(tmp_path):
+    telemetry_dir = tmp_path / "telemetry"
+    archetypes_dir = tmp_path / "archetypes"
+    telemetry_dir.mkdir()
+    archetypes_dir.mkdir()
+    now = pd.Timestamp("2026-01-01T00:00:00Z")
+    rng = np.random.default_rng(82)
+
+    _write_runs_csv(telemetry_dir, "t.csv", "some_unknown_project", "model-x", rng, now, count=12)
+
+    result = run_refit(
+        str(telemetry_dir), str(archetypes_dir), dry_run=False, now=now,
+        archetype_map_path=_write_map(tmp_path, {}),
+    )
+
+    assert result["records"] == {}
+    assert result["unmapped"] == {"some_unknown_project": 12}
+    assert list(archetypes_dir.iterdir()) == []
+
+
+def test_untagged_runs_are_counted_not_silently_dropped(tmp_path):
+    telemetry_dir = tmp_path / "telemetry"
+    archetypes_dir = tmp_path / "archetypes"
+    telemetry_dir.mkdir()
+    archetypes_dir.mkdir()
+    now = pd.Timestamp("2026-01-01T00:00:00Z")
+    rng = np.random.default_rng(83)
+
+    _write_runs_csv(telemetry_dir, "tagged.csv", "billing", "model-x", rng, now, count=31)
+    _write_runs_csv(telemetry_dir, "untagged.csv", None, "model-x", rng, now, count=7)
+
+    result = run_refit(
+        str(telemetry_dir), str(archetypes_dir), dry_run=False, now=now,
+        archetype_map_path=_write_map(tmp_path, {"billing": "chat_qa_light"}),
+    )
+
+    assert result["untagged_runs"] == 7
+    assert set(result["records"]) == {"chat_qa_light"}
+
+
+def test_a_tag_naming_an_existing_archetype_maps_to_itself(tmp_path):
+    """An explicit map entry is only needed for a genuine project tag."""
+    telemetry_dir = tmp_path / "telemetry"
+    archetypes_dir = tmp_path / "archetypes"
+    telemetry_dir.mkdir()
+    archetypes_dir.mkdir()
+    now = pd.Timestamp("2026-01-01T00:00:00Z")
+    rng = np.random.default_rng(84)
+
+    shutil.copyfile(
+        os.path.join(REPO_ROOT, "archetypes", "chat_qa_light.yaml"),
+        archetypes_dir / "chat_qa_light.yaml",
+    )
+    _write_runs_csv(telemetry_dir, "t.csv", "chat_qa_light", "model-x", rng, now, count=40)
+
+    result = run_refit(
+        str(telemetry_dir), str(archetypes_dir), dry_run=False, now=now,
+        archetype_map_path=_write_map(tmp_path, {}),
+    )
+
+    assert set(result["records"]) == {"chat_qa_light"}
+    assert result["unmapped"] == {}
+
+
+def test_load_archetype_map_returns_empty_for_a_missing_file(tmp_path):
+    assert refit_module.load_archetype_map(str(tmp_path / "nope.yaml")) == {}
+
+
+def test_main_warns_about_unmapped_tags_but_exits_zero(tmp_path, capsys):
+    """The nightly GitHub Action must not fail on day one just because some
+    project has no map entry yet."""
+    telemetry_dir = tmp_path / "telemetry"
+    archetypes_dir = tmp_path / "archetypes"
+    telemetry_dir.mkdir()
+    archetypes_dir.mkdir()
+    rng = np.random.default_rng(85)
+    now = pd.Timestamp.now(tz="UTC")
+
+    shutil.copyfile(
+        os.path.join(REPO_ROOT, "archetypes", "chat_qa_light.yaml"),
+        archetypes_dir / "chat_qa_light.yaml",
+    )
+    _write_runs_csv(telemetry_dir, "ok.csv", "chat_qa_light", "model-x", rng, now, count=35)
+    _write_runs_csv(telemetry_dir, "bad.csv", "mystery_project", "model-x", rng, now, count=9)
+
+    exit_code = refit_module.main([
+        "--telemetry-dir", str(telemetry_dir),
+        "--archetypes-dir", str(archetypes_dir),
+        "--archetype-map", _write_map(tmp_path, {}),
+    ])
+
+    assert exit_code == 0
+    output = capsys.readouterr()
+    combined = output.out + output.err
+    assert "mystery_project" in combined
+    assert "9" in combined
+
+
+def test_main_exits_nonzero_when_runs_exist_but_nothing_was_written(tmp_path, capsys):
+    telemetry_dir = tmp_path / "telemetry"
+    archetypes_dir = tmp_path / "archetypes"
+    telemetry_dir.mkdir()
+    archetypes_dir.mkdir()
+    rng = np.random.default_rng(86)
+    now = pd.Timestamp.now(tz="UTC")
+
+    _write_runs_csv(telemetry_dir, "bad.csv", "mystery_project", "model-x", rng, now, count=20)
+
+    exit_code = refit_module.main([
+        "--telemetry-dir", str(telemetry_dir),
+        "--archetypes-dir", str(archetypes_dir),
+        "--archetype-map", _write_map(tmp_path, {}),
+    ])
+
+    assert exit_code != 0
+    combined = "".join(capsys.readouterr())
+    assert "mystery_project" in combined
+
+
+def test_main_exits_zero_when_there_is_no_telemetry_at_all(tmp_path):
+    telemetry_dir = tmp_path / "telemetry"
+    archetypes_dir = tmp_path / "archetypes"
+    telemetry_dir.mkdir()
+    archetypes_dir.mkdir()
+
+    exit_code = refit_module.main([
+        "--telemetry-dir", str(telemetry_dir),
+        "--archetypes-dir", str(archetypes_dir),
+        "--archetype-map", _write_map(tmp_path, {}),
+    ])
+
+    assert exit_code == 0
+
+
+def test_shipped_archetype_map_is_loadable_and_targets_real_archetypes():
+    mapping = refit_module.load_archetype_map(os.path.join(REPO_ROOT, "archetype_map.yaml"))
+    for project, archetype in mapping.items():
+        assert isinstance(project, str) and isinstance(archetype, str)
+        assert os.path.exists(os.path.join(REPO_ROOT, "archetypes", f"{archetype}.yaml")), (
+            f"archetype_map.yaml points {project!r} at a nonexistent archetype {archetype!r}"
+        )

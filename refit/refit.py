@@ -31,6 +31,7 @@ import argparse
 import glob
 import math
 import os
+import sys
 from typing import Any, Mapping
 
 import numpy as np
@@ -635,6 +636,39 @@ def refit_archetype(
     }
 
 
+DEFAULT_ARCHETYPE_MAP_PATH = "archetype_map.yaml"
+
+
+def load_archetype_map(path: str = DEFAULT_ARCHETYPE_MAP_PATH) -> dict[str, str]:
+    """Load the versioned project -> archetype map (decision D-C).
+
+    Returns ``{}`` when the file does not exist: a missing map is not an
+    error, because a tag that already names an archetype file maps to itself
+    and needs no entry.
+    """
+    if not os.path.exists(path):
+        return {}
+    with open(path, "r", encoding="utf-8") as f:
+        doc = yaml.safe_load(f) or {}
+    projects = doc.get("projects") or {}
+    if not isinstance(projects, Mapping):
+        raise ValueError(f"{path}: `projects` must be a mapping of project tag -> archetype name")
+    return {str(k): str(v) for k, v in projects.items()}
+
+
+def _resolve_archetype(tag: str, archetype_map: Mapping[str, str], archetypes_dir: str) -> str | None:
+    """Resolve a telemetry tag to an archetype name, or None if unmapped.
+
+    A tag that already names a file in ``archetypes/`` maps to itself, so an
+    explicit entry is only needed for a genuine project tag.
+    """
+    if tag in archetype_map:
+        return archetype_map[tag]
+    if os.path.exists(os.path.join(archetypes_dir, f"{tag}.yaml")):
+        return tag
+    return None
+
+
 def _write_archetype(archetypes_dir: str, archetype: str, record: Mapping[str, Any]) -> None:
     """Merge ``record`` into the archetype's YAML document, in place.
 
@@ -663,14 +697,26 @@ def run_refit(
     archetypes_dir: str = "archetypes",
     dry_run: bool = False,
     now: pd.Timestamp | None = None,
-) -> dict[str, dict[str, Any]]:
+    archetype_map_path: str = DEFAULT_ARCHETYPE_MAP_PATH,
+) -> dict[str, Any]:
     """End-to-end refit: load telemetry, derive features, fit per archetype,
     and write (or, if dry_run, just return) the archetype YAML records.
 
-    Returns a dict keyed by archetype name mapping to the record that was
-    written (or would have been written under --dry-run).
+    Telemetry tags are PROJECT names, not archetype names (spec R3), so every
+    tag is resolved through ``archetype_map_path`` first. Returns::
+
+        {
+            "records": {archetype_name: record, ...},
+            "unmapped": {tag: run_count, ...},
+            "untagged_runs": int,
+        }
+
+    ``unmapped`` and ``untagged_runs`` exist so a project nobody mapped, and a
+    feed that lost its tag, are REPORTED rather than silently dropped -- the
+    previous `.dropna()` made both indistinguishable from "no telemetry".
     """
     now = now if now is not None else pd.Timestamp.now(tz="UTC")
+    archetype_map = load_archetype_map(archetype_map_path)
 
     df = load_telemetry(telemetry_dir)
     run_features = derive_run_features(df)
@@ -678,12 +724,25 @@ def run_refit(
     window_cutoff = now - pd.Timedelta(days=RECENCY_WINDOW_DAYS)
     windowed = run_features.loc[run_features["timestamp"] >= window_cutoff] if not run_features.empty else run_features
 
+    untagged_runs = 0
+    unmapped: dict[str, int] = {}
+    grouped: dict[str, list[pd.DataFrame]] = {}
+
+    if not windowed.empty:
+        untagged_runs = int(windowed["archetype"].isna().sum())
+        for tag in sorted(windowed["archetype"].dropna().unique().tolist()):
+            tag_runs = windowed.loc[windowed["archetype"] == tag]
+            archetype = _resolve_archetype(str(tag), archetype_map, archetypes_dir)
+            if archetype is None:
+                unmapped[str(tag)] = int(len(tag_runs))
+                continue
+            grouped.setdefault(archetype, []).append(tag_runs)
+
     records: dict[str, dict[str, Any]] = {}
-    archetype_names = sorted(windowed["archetype"].dropna().unique().tolist()) if not windowed.empty else []
-    for archetype in archetype_names:
-        archetype_runs = windowed.loc[windowed["archetype"] == archetype]
-        record = refit_archetype(archetype, archetype_runs, archetypes_dir, now)
-        records[archetype] = record
+    for archetype in sorted(grouped):
+        # Several project tags can legitimately map onto one archetype.
+        archetype_runs = pd.concat(grouped[archetype], ignore_index=True)
+        records[archetype] = refit_archetype(archetype, archetype_runs, archetypes_dir, now)
 
     if dry_run:
         for archetype, record in records.items():
@@ -694,22 +753,83 @@ def run_refit(
         for archetype, record in records.items():
             _write_archetype(archetypes_dir, archetype, record)
 
-    return records
+    return {"records": records, "unmapped": unmapped, "untagged_runs": untagged_runs}
 
 
-def main() -> None:
+def main(argv: list[str] | None = None) -> int:
+    """CLI entry point. Returns a process exit code.
+
+    Exit-code contract, which the nightly GitHub Action depends on:
+
+    * **0** when there was nothing to do (no telemetry in the window), and
+      when at least one archetype was calibrated -- even if some tags were
+      unmapped. An unmapped project is a configuration gap that a human fixes
+      by editing `archetype_map.yaml`; failing the job for it would make the
+      nightly Action red from day one, when no project is mapped yet, and a
+      permanently-red job is a job nobody reads.
+    * **non-zero** only when there WERE runs in the window and NOT ONE record
+      was written. That is the case worth waking someone for: telemetry is
+      arriving and none of it is reaching an archetype.
+
+    Unmapped tags and untagged runs are always printed by name with their run
+    counts, so "loudly reported" does not depend on the exit code.
+    """
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--telemetry-dir", default="telemetry", help="Directory of telemetry CSV files.")
     parser.add_argument("--archetypes-dir", default="archetypes", help="Directory to write archetype YAML files to.")
+    parser.add_argument(
+        "--archetype-map",
+        default=DEFAULT_ARCHETYPE_MAP_PATH,
+        help="Versioned project -> archetype map (decision D-C).",
+    )
     parser.add_argument(
         "--dry-run",
         action="store_true",
         help="Print what would be written without writing any files.",
     )
-    args = parser.parse_args()
-    run_refit(telemetry_dir=args.telemetry_dir, archetypes_dir=args.archetypes_dir, dry_run=args.dry_run)
+    args = parser.parse_args(argv)
+
+    result = run_refit(
+        telemetry_dir=args.telemetry_dir,
+        archetypes_dir=args.archetypes_dir,
+        dry_run=args.dry_run,
+        archetype_map_path=args.archetype_map,
+    )
+
+    records = result["records"]
+    unmapped = result["unmapped"]
+    untagged_runs = result["untagged_runs"]
+
+    print(f"Calibrated {len(records)} archetype(s): {sorted(records) or '(none)'}")
+
+    if unmapped:
+        total_unmapped = sum(unmapped.values())
+        print(
+            f"WARNING: {total_unmapped} run(s) carried a tag with no archetype mapping "
+            f"and calibrated NOTHING. Add an entry to {args.archetype_map} for each:",
+            file=sys.stderr,
+        )
+        for tag, count in sorted(unmapped.items(), key=lambda kv: (-kv[1], kv[0])):
+            print(f"  {tag}: {count} run(s)", file=sys.stderr)
+    if untagged_runs:
+        print(
+            f"WARNING: {untagged_runs} run(s) in the window carried NO archetype/project tag "
+            "at all and calibrated nothing. Check the [TRACE_META] marker in the harvester.",
+            file=sys.stderr,
+        )
+
+    mapped_runs = sum(int(record["sample_size"]) for record in records.values())
+    total_runs = mapped_runs + sum(unmapped.values()) + untagged_runs
+    if total_runs > 0 and not records:
+        print(
+            f"ERROR: {total_runs} run(s) in the window, but not one archetype was written. "
+            "Telemetry is arriving and none of it reaches an archetype.",
+            file=sys.stderr,
+        )
+        return 1
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())
 

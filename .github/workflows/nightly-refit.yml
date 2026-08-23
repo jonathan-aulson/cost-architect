@@ -25,8 +25,15 @@ jobs:
       - name: Install dependencies
         run: pip install -r requirements.txt
 
+      # Exit-code contract (see refit.main): 0 when there was nothing to do
+      # or at least one archetype was calibrated -- INCLUDING when some
+      # project tags have no entry in archetype_map.yaml yet, which is the
+      # normal state until every instrumented project is mapped. Unmapped
+      # tags and untagged runs are printed to stderr with their run counts
+      # and show up in the job log. The job fails only when runs arrived in
+      # the window and not one of them reached an archetype.
       - name: Run nightly refit
-        run: python refit/refit.py
+        run: python refit/refit.py --archetype-map archetype_map.yaml
 
       - name: Detect changed archetype files
         id: detect
