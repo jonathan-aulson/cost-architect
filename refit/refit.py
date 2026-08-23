@@ -84,6 +84,33 @@ DEFAULT_SEED_FITTED = {
     "cache_hit_rate": {"dist": "beta", "a": 2, "b": 2},
     "retry_rate": {"dist": "beta", "a": 1, "b": 20},
     "tool_result_size": {"dist": "lognormal", "mu": math.log(500) - 0.125, "sigma": 0.5},
+    # Matches the band every shipped archetypes/*.yaml uses. Needed as a
+    # fallback because reasoning is unobservable for the primary production
+    # feed, so this prior is what gets carried forward.
+    "reasoning_multiplier": {"dist": "beta_scaled", "a": 2, "b": 5, "low": 1.0, "high": 3.0},
+}
+
+# Features that only carry signal when the SOURCE can observe them.
+#
+# `retry_of` is null for every source that cannot mark a retry (the gateway
+# hardcodes it), so retry_rate is then identically 0. Anthropic does not break
+# thinking out of output_tokens, so reasoning_multiplier is then identically
+# 1.0. Fitting either produces a degenerate distribution -- a=1e-3, b=999.999,
+# a spike on the single observed value -- which is not a measurement. It
+# asserts "this never happens" with the authority of the word `calibrated`,
+# and its CDF at the only observed value is 0, so the KS drift test returns
+# D=1.0, p=0.0 and flags drift unconditionally on every nightly run (R13).
+#
+# When a conditional feature is flat, its prior is CARRIED FORWARD and named
+# in the record's `carried_forward` list. A data gap must never be laundered
+# into a calibrated fact.
+CONDITIONAL_FEATURES = frozenset({"retry_rate", "reasoning_multiplier"})
+
+# What counts as signal for each conditional feature: the value a source that
+# cannot observe the thing reports for every single run.
+_CONDITIONAL_DEGENERATE_VALUE = {
+    "retry_rate": 0.0,
+    "reasoning_multiplier": 1.0,
 }
 
 
@@ -386,19 +413,24 @@ def _distribution_cdf(spec: Mapping[str, Any]):
     raise ValueError(f"Unsupported distribution for KS test: {dist!r}")
 
 
-def _check_drift(run_features: pd.DataFrame, fitted: Mapping[str, Mapping[str, Any]], now: pd.Timestamp) -> bool:
+def _check_drift(run_features: pd.DataFrame, carried_forward: frozenset[str], now: pd.Timestamp) -> bool:
     """KS test the most-recent-30-days sample against a distribution fit
     from OLDER data only, flagging drift if any feature's p-value falls
     below DRIFT_P_THRESHOLD.
 
-    ``fitted`` (the params actually being written to the archetype file) is
-    deliberately NOT used for this comparison: it was fit from the full
-    recency-weighted window, which already includes the recent 30 days
-    being tested. Testing the recent sample against a distribution built in
-    part from that same sample is self-referential and biases towards
-    never detecting drift. Instead, a held-out distribution is refit here
-    using only data older than the recent window, so the KS test compares
-    truly out-of-sample recent behavior against prior behavior.
+    The distribution actually written to the archetype file is deliberately
+    NOT used for this comparison: it was fit from the full recency-weighted
+    window, which already includes the recent 30 days being tested. Testing
+    the recent sample against a distribution built in part from that same
+    sample is self-referential and biases towards never detecting drift.
+    Instead, a held-out distribution is refit here using only data older than
+    the recent window.
+
+    Features named in ``carried_forward`` are SKIPPED. They were not fitted
+    this cycle because the source cannot observe them, so their samples are a
+    single repeated value; a KS test against a distribution fitted from that
+    same degenerate sample returns D=1.0, p=0.0 and would flag drift on every
+    nightly run forever (spec R13).
     """
     recent_cutoff = now - pd.Timedelta(days=DRIFT_WINDOW_DAYS)
     recent = run_features.loc[run_features["timestamp"] >= recent_cutoff]
@@ -409,6 +441,8 @@ def _check_drift(run_features: pd.DataFrame, fitted: Mapping[str, Mapping[str, A
     older_weights = _recency_weights(older["timestamp"], now)
 
     for feature_name, fitter in FEATURE_FITTERS.items():
+        if feature_name in carried_forward:
+            continue
         sample = recent[feature_name].to_numpy(dtype=float)
         if len(sample) < MIN_DRIFT_SAMPLE:
             continue
@@ -469,6 +503,24 @@ def _load_existing_fitted(archetypes_dir: str, archetype: str) -> dict[str, Any]
     return _plain(fitted) if fitted is not None else None
 
 
+def _feature_is_observable(feature: str, run_features: pd.DataFrame) -> bool:
+    """True if a conditional feature actually varies from its degenerate default.
+
+    A non-conditional feature is always observable. A conditional one carries
+    signal only if at least one run reports something other than the value a
+    blind source would report for every run.
+    """
+    if feature not in CONDITIONAL_FEATURES:
+        return True
+    if feature not in run_features.columns or run_features.empty:
+        return False
+    values = run_features[feature].to_numpy(dtype=float)
+    values = values[np.isfinite(values)]
+    if values.size == 0:
+        return False
+    return bool(np.any(values > _CONDITIONAL_DEGENERATE_VALUE[feature]))
+
+
 def _reasoning_band(existing_fitted: Mapping[str, Any] | None) -> tuple[float, float]:
     """Support band for the reasoning_multiplier fit, taken from the prior."""
     spec = (existing_fitted or {}).get("reasoning_multiplier") or {}
@@ -512,24 +564,30 @@ def refit_archetype(
         fitted = {
             feature: fitter(run_features[feature].to_numpy(dtype=float), weights)
             for feature, fitter in FEATURE_FITTERS.items()
+            if _feature_is_observable(feature, run_features)
         }
         # reasoning_multiplier is fitted outside FEATURE_FITTERS because its
         # fitter needs a support band, which FEATURE_FITTERS' dispatch
         # signature cannot carry (spec N7). The band comes from the existing
         # prior so calibration cannot narrow the support -- see
         # fit_beta_scaled's docstring.
-        low, high = _reasoning_band(existing)
-        fitted["reasoning_multiplier"] = fit_beta_scaled(
-            run_features["reasoning_multiplier"].to_numpy(dtype=float), weights, low, high
-        )
+        if _feature_is_observable("reasoning_multiplier", run_features):
+            low, high = _reasoning_band(existing)
+            fitted["reasoning_multiplier"] = fit_beta_scaled(
+                run_features["reasoning_multiplier"].to_numpy(dtype=float), weights, low, high
+            )
         # Merge onto the prior instead of replacing it: a key the prior
         # carried but this cycle did not fit (e.g. a hand-authored
         # distribution with no fitter) survives, and is reported so nobody
         # mistakes a carried-forward prior for a fresh measurement.
         newly_fitted = fitted
-        carried_forward = sorted(k for k in (existing or {}) if k not in newly_fitted)
-        fitted = {**(existing or {}), **newly_fitted}
-        drift = _check_drift(run_features, fitted, now)
+        # DEFAULT_SEED_FITTED backstops a conditional feature that was never
+        # observable and has no prior on disk, so the archetype still carries
+        # a usable (and honestly labelled) parameter for it.
+        prior = {**DEFAULT_SEED_FITTED, **(existing or {})}
+        carried_forward = sorted(k for k in prior if k not in newly_fitted)
+        fitted = {**prior, **newly_fitted}
+        drift = _check_drift(run_features, frozenset(carried_forward), now)
 
     return {
         "archetype": archetype,

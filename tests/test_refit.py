@@ -17,6 +17,7 @@ import refit.refit as refit_module
 from refit.refit import (
     DEFAULT_SEED_FITTED,
     SAMPLE_SIZE_FLOOR,
+    _feature_is_observable,
     derive_run_features,
     load_telemetry,
     run_refit,
@@ -202,7 +203,18 @@ def test_load_telemetry_concatenates_all_csvs(tmp_path):
     assert len(df) == 4  # 2 turns each, no retries
 
 
-def _write_runs_csv(telemetry_dir, filename, archetype, model_id, rng, now, count, days_ago=0.0):
+def _write_runs_csv(
+    telemetry_dir,
+    filename,
+    archetype,
+    model_id,
+    rng,
+    now,
+    count,
+    days_ago=0.0,
+    retries=True,
+    reasoning=False,
+):
     rows = []
     for i in range(count):
         # Real variance in turn count (not a fixed value) so a negbinom fit
@@ -216,7 +228,11 @@ def _write_runs_csv(telemetry_dir, filename, archetype, model_id, rng, now, coun
         tool_result = float(rng.lognormal(mean=6.5, sigma=0.35))
         cache_hit_rate = float(np.clip(rng.beta(5, 3), 0.0, 1.0))
         retry_prob = float(np.clip(rng.beta(3, 17), 0.0, 1.0))
-        n_retries = int(rng.binomial(turns, retry_prob))
+        n_retries = int(rng.binomial(turns, retry_prob)) if retries else 0
+        # A source that cannot break thinking out of its output total reports
+        # no reasoning at all -- the default here, matching every Anthropic
+        # feed. `reasoning=True` models a source that can.
+        per_turn_reasoning = float(output * rng.uniform(0.1, 0.8)) if reasoning else 0.0
         timestamp = now - pd.Timedelta(days=days_ago)
         rows.extend(
             _build_run_rows(
@@ -230,6 +246,7 @@ def _write_runs_csv(telemetry_dir, filename, archetype, model_id, rng, now, coun
                 tool_result=tool_result,
                 cache_hit_rate=cache_hit_rate,
                 n_retries=n_retries,
+                per_turn_reasoning=per_turn_reasoning,
             )
         )
     pd.DataFrame(rows)[BASE_COLUMNS].to_csv(telemetry_dir / filename, index=False)
@@ -628,7 +645,10 @@ def test_calibrated_archetype_fits_reasoning_multiplier_from_the_prior_band(tmp_
     now = pd.Timestamp("2026-01-01T00:00:00Z")
     rng = np.random.default_rng(31)
 
-    _write_runs_csv(telemetry_dir, "large.csv", "reasoning_archetype", "model-x", rng, now, count=45)
+    _write_runs_csv(
+        telemetry_dir, "large.csv", "reasoning_archetype", "model-x", rng, now,
+        count=45, reasoning=True,
+    )
 
     records = run_refit(str(telemetry_dir), str(archetypes_dir), dry_run=False, now=now)
     fitted = records["reasoning_archetype"]["fitted"]
@@ -746,3 +766,115 @@ def test_new_archetype_without_a_prior_gets_tags_from_observed_models(tmp_path):
     assert record["observed_models"] == ["model-x"]
     written = yaml.safe_load((archetypes_dir / "fresh_archetype.yaml").read_text(encoding="utf-8"))
     assert written["observed_models"] == ["model-x"]
+
+
+# --- B4: never fit an unobservable feature --------------------------------
+#
+# retry_rate is identically 0 when the source cannot mark a retry, and
+# reasoning_multiplier identically 1.0 when it cannot break out thinking.
+# Fitting either produces a degenerate distribution whose CDF at the only
+# observed value is 0 -- so the KS test returns D=1.0, p=0.0 and drift is
+# flagged unconditionally, nightly, forever -- while stamping "this never
+# happens" onto the archetype as a calibrated fact.
+
+
+def _calibrate(tmp_path, name, rng, *, retries, reasoning, count=45, prior=None):
+    telemetry_dir = tmp_path / "telemetry"
+    archetypes_dir = tmp_path / "archetypes"
+    telemetry_dir.mkdir(exist_ok=True)
+    archetypes_dir.mkdir(exist_ok=True)
+    now = pd.Timestamp("2026-01-01T00:00:00Z")
+    if prior is not None:
+        with open(archetypes_dir / f"{name}.yaml", "w") as f:
+            yaml.safe_dump(prior, f, sort_keys=False)
+    _write_runs_csv(
+        telemetry_dir, f"{name}.csv", name, "model-x", rng, now,
+        count=count, retries=retries, reasoning=reasoning,
+    )
+    records = run_refit(str(telemetry_dir), str(archetypes_dir), dry_run=False, now=now)
+    return records[name]
+
+
+def test_unobservable_retry_rate_is_carried_forward_not_fitted(tmp_path):
+    record = _calibrate(tmp_path, "no_retries", np.random.default_rng(61), retries=False, reasoning=False)
+
+    assert record["provenance"] == "calibrated"
+    assert "retry_rate" in record["carried_forward"]
+    # The seeded prior survives untouched; nothing degenerate is written.
+    assert record["fitted"]["retry_rate"] == DEFAULT_SEED_FITTED["retry_rate"]
+
+
+def test_unobservable_reasoning_multiplier_is_carried_forward_not_fitted(tmp_path):
+    record = _calibrate(tmp_path, "no_reasoning", np.random.default_rng(62), retries=True, reasoning=False)
+
+    assert record["provenance"] == "calibrated"
+    assert "reasoning_multiplier" in record["carried_forward"]
+    spec = record["fitted"]["reasoning_multiplier"]
+    # NOT the degenerate a=1e-3, b=999.999 that a flat 1.0 sample fits to.
+    assert spec["a"] > 0.5, f"degenerate reasoning fit written as calibrated: {spec}"
+    assert spec == refit_module.DEFAULT_SEED_FITTED["reasoning_multiplier"]
+
+
+def test_observable_retry_rate_is_still_fitted(tmp_path):
+    record = _calibrate(tmp_path, "with_retries", np.random.default_rng(63), retries=True, reasoning=False)
+
+    assert "retry_rate" not in record["carried_forward"]
+    assert record["fitted"]["retry_rate"] != DEFAULT_SEED_FITTED["retry_rate"]
+
+
+def test_observable_reasoning_multiplier_is_still_fitted(tmp_path):
+    record = _calibrate(tmp_path, "with_reasoning", np.random.default_rng(64), retries=True, reasoning=True)
+
+    assert "reasoning_multiplier" not in record["carried_forward"]
+    spec = record["fitted"]["reasoning_multiplier"]
+    assert spec["dist"] == "beta_scaled"
+    fitted_mean = spec["low"] + (spec["high"] - spec["low"]) * spec["a"] / (spec["a"] + spec["b"])
+    # per_turn_reasoning = output * U(0.1, 0.8) -> true multiplier mean 1.45.
+    assert fitted_mean == pytest.approx(1.45, rel=0.15)
+
+
+def test_carried_forward_feature_is_never_drift_tested(tmp_path):
+    """Spec R13. Every archetype fitted from the primary production feed
+    reports retry_rate == 0 for every run. KS-testing that flat sample against
+    a distribution fitted from the same flat sample returns D=1.0, p=0.0, so
+    drift is flagged on every single nightly run forever.
+
+    Asserted as a PAIR of calls on one fixed dataset (seed pinned, chosen so
+    retry_rate is the only feature that fires) rather than as a bare
+    `drift is False`: the one-sample KS test is anti-conservative in general,
+    which is a separate defect that B5 addresses.
+    """
+    telemetry_dir = tmp_path / "telemetry"
+    telemetry_dir.mkdir()
+    now = pd.Timestamp("2026-01-01T00:00:00Z")
+    rng = np.random.default_rng(3)
+
+    _write_runs_csv(
+        telemetry_dir, "history.csv", "flat_archetype", "model-x", rng, now,
+        count=40, days_ago=70, retries=False, reasoning=False,
+    )
+    _write_runs_csv(
+        telemetry_dir, "recent.csv", "flat_archetype", "model-x", rng, now,
+        count=20, days_ago=2, retries=False, reasoning=False,
+    )
+    run_features = derive_run_features(load_telemetry(str(telemetry_dir)))
+
+    assert not _feature_is_observable("retry_rate", run_features)
+    # Every run reports retry_rate == 0, drawn from ONE stationary process --
+    # yet testing it flags drift.
+    assert refit_module._check_drift(run_features, frozenset(), now) is True
+    # Carrying it forward removes it from the comparison entirely.
+    assert refit_module._check_drift(run_features, frozenset({"retry_rate"}), now) is False
+
+
+def test_calibrated_record_never_writes_a_degenerate_conditional_fit(tmp_path):
+    """The single most important invariant in the calibration loop: a field
+    the source cannot observe is carried forward, never fitted to a degenerate
+    constant and stamped `calibrated`."""
+    record = _calibrate(tmp_path, "blind_source", np.random.default_rng(66), retries=False, reasoning=False)
+
+    assert record["provenance"] == "calibrated"
+    assert set(record["carried_forward"]) >= {"retry_rate", "reasoning_multiplier"}
+    for feature in refit_module.CONDITIONAL_FEATURES:
+        spec = record["fitted"][feature]
+        assert spec == DEFAULT_SEED_FITTED[feature], f"{feature} was fitted from a data gap: {spec}"
