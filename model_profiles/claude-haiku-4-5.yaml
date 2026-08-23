@@ -1,0 +1,37 @@
+# Model profile for Claude Haiku 4.5.
+#
+# token_weights are RELATIVE weights against uncached input (pinned at 1.0),
+# never currency: cache write 1.25x, cache read 0.1x, and output 5x uncached
+# input, with reasoning tokens billing as output tokens. Those ratios are exact
+# arithmetic on published per-token rates, hence field_provenance `published`.
+#
+# long_context_threshold is `inferred`: no long-context regime is published as a
+# token count. It is set to min(200000, 0.75 * context_window), which keeps it
+# strictly below the window -- a threshold at or above the window would make the
+# long-context event a duplicate of overflow.
+#
+# cache_write_ratio is `seeded`: it is the fraction of non-cache-read input the
+# harness writes to cache, which is a property of how the harness is driven, not
+# of the model, and nobody has measured it here yet.
+model_id: claude-haiku-4-5
+display_name: Claude Haiku 4.5
+family: claude
+source: >-
+  hand-seeded from Anthropic's published model documentation; Azure AI Foundry catalog sync not yet run (no credential as of 2026-08-23)
+last_reviewed: '2026-08-23'
+context_window: 200000
+long_context_threshold: 150000
+reasoning_configured: true
+cache_write_ratio: 0.25
+token_weights:
+  input_uncached: 1.0
+  input_cache_write: 1.25
+  input_cache_read: 0.1
+  output: 5.0
+  output_reasoning: 5.0
+field_provenance:
+  context_window: published
+  long_context_threshold: inferred
+  reasoning_configured: published
+  cache_write_ratio: seeded
+  token_weights: published
