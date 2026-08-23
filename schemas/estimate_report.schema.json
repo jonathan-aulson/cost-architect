@@ -1,0 +1,213 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://allata.com/cost-architect/schemas/estimate_report.schema.json",
+  "title": "Cost Architect estimate report",
+  "description": "The single document the engine emits for one estimate. Two invariants are enforced structurally rather than by convention. (1) All five token classes are always present, so a consumer never has to distinguish 'zero' from 'not reported'. (2) NO CURRENCY AMOUNTS ANYWHERE: the engine reports token counts and relative token weights only, and 'additionalProperties: false' at every level means a report carrying a field such as estimated_cost_usd is rejected, not merely ignored. That rejection is the one place the no-dollars invariant can actually be enforced, so do not relax additionalProperties to add a field -- add it to the schema deliberately. The 'tornado' entry shape deliberately matches the engine's CURRENT output ({assumption, variance, variance_share}); the tornado rework is deferred, so rank/normalized_share are not part of this contract.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "generated_at",
+    "trials",
+    "seed",
+    "token_weights",
+    "assumptions",
+    "provenance",
+    "model_profiles",
+    "rollup",
+    "tornado",
+    "limitations"
+  ],
+  "properties": {
+    "schema_version": {
+      "type": "string",
+      "pattern": "^(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)$",
+      "description": "Semver of this contract. Consumers pin the major."
+    },
+    "generated_at": {
+      "type": "string",
+      "minLength": 1,
+      "description": "ISO-8601 timestamp, supplied by the caller so a report is reproducible."
+    },
+    "estimate_id": {"type": "string"},
+    "trials": {"type": "integer", "minimum": 1},
+    "seed": {"type": "integer"},
+    "token_weights": {"$ref": "#/$defs/token_weights"},
+    "assumptions": {
+      "type": "array",
+      "description": "Every input the estimate rests on, shown BEFORE the numbers. 'source' says who chose it.",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["name", "value", "source"],
+        "properties": {
+          "name": {"type": "string"},
+          "value": true,
+          "source": {"enum": ["user", "default", "archetype", "model_profile"]},
+          "note": {"type": "string"}
+        }
+      }
+    },
+    "provenance": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["seeded_share", "calibrated_share", "archetypes"],
+      "description": "How much of this estimate is an educated guess. seeded_share/calibrated_share are weighted by cost-weighted P50 contribution, not by archetype count.",
+      "properties": {
+        "seeded_share": {"$ref": "#/$defs/unit_interval"},
+        "calibrated_share": {"$ref": "#/$defs/unit_interval"},
+        "archetypes": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["archetype", "provenance", "sample_size"],
+            "properties": {
+              "archetype": {"type": "string"},
+              "provenance": {"enum": ["seeded", "calibrated"]},
+              "sample_size": {"type": "integer", "minimum": 0},
+              "drift": {"type": "boolean"},
+              "carried_forward": {
+                "type": "array",
+                "items": {"type": "string"},
+                "description": "Features that could not be fitted from telemetry and kept their prior. Never fabricated."
+              },
+              "weighted_share": {"$ref": "#/$defs/unit_interval"}
+            }
+          }
+        }
+      }
+    },
+    "model_profiles": {
+      "type": "object",
+      "description": "Model id -> the provenance of the profile used. 'seeded' means the numbers are a hand-authored guess.",
+      "additionalProperties": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["family", "provenance"],
+        "properties": {
+          "family": {"type": "string"},
+          "provenance": {"enum": ["published", "inferred", "seeded"]}
+        }
+      }
+    },
+    "rollup": {"$ref": "#/$defs/node"},
+    "nodes": {
+      "type": "object",
+      "description": "Every node in the org -> team -> project -> task tree, keyed as '<node_type>:<node_id>'.",
+      "additionalProperties": {"$ref": "#/$defs/node"}
+    },
+    "per_run": {
+      "$ref": "#/$defs/node",
+      "description": "The same rollup shape at single-run volume. Per-run spread is far wider than the period-level spread, because a period total is a sum of independent runs."
+    },
+    "tornado": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["assumption", "variance", "variance_share"],
+        "properties": {
+          "assumption": {"type": "string"},
+          "variance": {"type": "number", "minimum": 0},
+          "variance_share": {"type": "number"}
+        }
+      }
+    },
+    "limitations": {
+      "type": "array",
+      "items": {"type": "string"},
+      "description": "Plain-language statements of what this estimate cannot tell you. Required (not optional) so the epistemic-uncertainty disclosure always has a home."
+    }
+  },
+  "$defs": {
+    "unit_interval": {"type": "number", "minimum": 0, "maximum": 1},
+    "token_class_names": {
+      "comment": "The five classes are fixed. A sixth would change how every consumer sums a total, so it is a deliberate schema change.",
+      "enum": [
+        "input_uncached",
+        "input_cache_write",
+        "input_cache_read",
+        "output",
+        "output_reasoning"
+      ]
+    },
+    "token_weights": {
+      "type": "object",
+      "description": "RELATIVE weights only -- never a currency rate. Used to compare token classes against one another and nothing else.",
+      "additionalProperties": false,
+      "required": [
+        "input_uncached",
+        "input_cache_write",
+        "input_cache_read",
+        "output",
+        "output_reasoning"
+      ],
+      "properties": {
+        "input_uncached": {"type": "number", "minimum": 0},
+        "input_cache_write": {"type": "number", "minimum": 0},
+        "input_cache_read": {"type": "number", "minimum": 0},
+        "output": {"type": "number", "minimum": 0},
+        "output_reasoning": {"type": "number", "minimum": 0}
+      }
+    },
+    "percentile_triplet": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["p50", "p80", "p95"],
+      "properties": {
+        "p50": {"type": "number", "minimum": 0},
+        "p80": {"type": "number", "minimum": 0},
+        "p95": {"type": "number", "minimum": 0}
+      }
+    },
+    "percentiles": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "input_uncached",
+        "input_cache_write",
+        "input_cache_read",
+        "output",
+        "output_reasoning"
+      ],
+      "properties": {
+        "input_uncached": {"$ref": "#/$defs/percentile_triplet"},
+        "input_cache_write": {"$ref": "#/$defs/percentile_triplet"},
+        "input_cache_read": {"$ref": "#/$defs/percentile_triplet"},
+        "output": {"$ref": "#/$defs/percentile_triplet"},
+        "output_reasoning": {"$ref": "#/$defs/percentile_triplet"}
+      }
+    },
+    "node": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["node_type", "node_id", "by_model"],
+      "properties": {
+        "node_type": {"enum": ["org", "team", "project", "task"]},
+        "node_id": {"type": "string"},
+        "by_model": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["percentiles", "event_rates", "expected_runs_per_period"],
+            "properties": {
+              "percentiles": {"$ref": "#/$defs/percentiles"},
+              "event_rates": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["overflow", "threshold_crossed"],
+                "properties": {
+                  "overflow": {"$ref": "#/$defs/unit_interval"},
+                  "threshold_crossed": {"$ref": "#/$defs/unit_interval"}
+                }
+              },
+              "expected_runs_per_period": {"type": "number", "minimum": 0}
+            }
+          }
+        }
+      }
+    }
+  }
+}

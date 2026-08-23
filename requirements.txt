@@ -3,3 +3,4 @@ scipy
 pyyaml
 pandas
 pytest
+jsonschema
