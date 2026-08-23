@@ -1176,3 +1176,93 @@ def test_shipped_archetype_map_is_loadable_and_targets_real_archetypes():
         assert os.path.exists(os.path.join(REPO_ROOT, "archetypes", f"{archetype}.yaml")), (
             f"archetype_map.yaml points {project!r} at a nonexistent archetype {archetype!r}"
         )
+
+
+# --- B7: bound telemetry growth, make ingestion idempotent ----------------
+#
+# Spec F6 + duplicate ingestion. The harvester commits one CSV per source per
+# night forever and load_telemetry read every one of them before filtering to
+# 90 days. And a re-run or an overlapping harvest window duplicates rows,
+# which inflates turns_per_run for every affected run.
+
+
+def _dated_csv(telemetry_dir, filename, tag, rng, now, count, days_ago=0.0):
+    _write_runs_csv(telemetry_dir, filename, tag, "model-x", rng, now, count=count, days_ago=days_ago)
+
+
+def test_load_telemetry_skips_files_dated_outside_the_window(tmp_path):
+    telemetry_dir = tmp_path / "telemetry"
+    telemetry_dir.mkdir()
+    now = pd.Timestamp("2026-06-01T00:00:00Z")
+    rng = np.random.default_rng(91)
+
+    _dated_csv(telemetry_dir, "appinsights_20260530.csv", "fresh", rng, now, 2)
+    _dated_csv(telemetry_dir, "appinsights_20250101.csv", "stale", rng, now, 2, days_ago=500)
+    _dated_csv(telemetry_dir, "claude_code_2026-05-20.csv", "dashed", rng, now, 2)
+
+    df = load_telemetry(str(telemetry_dir), now=now)
+
+    assert set(df["archetype"]) == {"fresh", "dashed"}
+
+
+def test_load_telemetry_still_reads_an_undated_filename(tmp_path):
+    """A hand-dropped export has no date in its name; refusing to read it
+    would silently ignore data an operator deliberately placed."""
+    telemetry_dir = tmp_path / "telemetry"
+    telemetry_dir.mkdir()
+    now = pd.Timestamp("2026-06-01T00:00:00Z")
+    rng = np.random.default_rng(92)
+
+    _dated_csv(telemetry_dir, "manual_export.csv", "handmade", rng, now, 2)
+
+    df = load_telemetry(str(telemetry_dir), now=now)
+    assert set(df["archetype"]) == {"handmade"}
+
+
+def test_the_same_csv_ingested_twice_yields_identical_run_features(tmp_path):
+    """A harvester re-run, or two overlapping harvest windows, must not
+    inflate turns_per_run."""
+    telemetry_dir = tmp_path / "telemetry"
+    telemetry_dir.mkdir()
+    now = pd.Timestamp("2026-06-01T00:00:00Z")
+    rng = np.random.default_rng(93)
+
+    _dated_csv(telemetry_dir, "appinsights_20260531.csv", "demo", rng, now, 6)
+    once = derive_run_features(load_telemetry(str(telemetry_dir), now=now))
+
+    shutil.copyfile(
+        telemetry_dir / "appinsights_20260531.csv",
+        telemetry_dir / "appinsights_20260601.csv",
+    )
+    twice = derive_run_features(load_telemetry(str(telemetry_dir), now=now))
+
+    assert len(twice) == len(once)
+    pd.testing.assert_frame_equal(
+        once.sort_values("run_id").reset_index(drop=True),
+        twice.sort_values("run_id").reset_index(drop=True),
+    )
+
+
+def test_duplicate_rows_do_not_inflate_turns_per_run(tmp_path):
+    telemetry_dir = tmp_path / "telemetry"
+    telemetry_dir.mkdir()
+    now = pd.Timestamp("2026-06-01T00:00:00Z")
+
+    rows = _build_run_rows(
+        run_id="run-dup",
+        archetype="demo",
+        model_id="model-x",
+        timestamp=now - pd.Timedelta(days=1),
+        turns=3,
+        first_input=1000.0,
+        per_turn_output=200.0,
+        tool_result=150.0,
+        cache_hit_rate=0.4,
+    )
+    frame = pd.DataFrame(rows + rows)[BASE_COLUMNS]
+    frame.to_csv(telemetry_dir / "appinsights_20260531.csv", index=False)
+
+    features = derive_run_features(load_telemetry(str(telemetry_dir), now=now))
+
+    assert len(features) == 1
+    assert features.iloc[0]["turns_per_run"] == 3

@@ -31,6 +31,7 @@ import argparse
 import glob
 import math
 import os
+import re
 import sys
 from typing import Any, Mapping
 
@@ -58,6 +59,15 @@ REQUIRED_COLUMNS = (
 
 # Runs older than this are excluded from fitting entirely.
 RECENCY_WINDOW_DAYS = 90
+# Slack added to RECENCY_WINDOW_DAYS when deciding whether a telemetry FILE is
+# worth opening at all, based on the date in its name. A file's name dates the
+# harvest, not the calls inside it, so a nightly batch can carry rows from
+# slightly before its own date; two days covers that and a late/retried run.
+TELEMETRY_FILENAME_GRACE_DAYS = 2
+# Identity of a single call. A harvester re-run, or two harvest windows that
+# overlap, re-commits rows that are already on disk; concatenating them
+# silently inflates turns_per_run for every affected run.
+DEDUPE_KEY = ("run_id", "turn_index", "retry_of", "timestamp")
 # Exponential recency weighting half-life within the window.
 RECENCY_HALF_LIFE_DAYS = 30
 # Window used for the KS drift check.
@@ -122,9 +132,61 @@ _CONDITIONAL_DEGENERATE_VALUE = {
 }
 
 
-def load_telemetry(telemetry_dir: str) -> pd.DataFrame:
-    """Load and concatenate every CSV file under ``telemetry_dir``."""
-    paths = sorted(glob.glob(os.path.join(telemetry_dir, "*.csv")))
+# `appinsights_20260601.csv` or `claude_code_2026-06-01.csv`. Bounded on both
+# sides so a longer digit run (an id, a hash) is not mistaken for a date.
+_FILENAME_DATE_RE = re.compile(r"(?<!\d)(\d{4})-?(\d{2})-?(\d{2})(?!\d)")
+
+
+def _filename_date(path: str) -> pd.Timestamp | None:
+    """The harvest date encoded in a telemetry filename, or None."""
+    match = _FILENAME_DATE_RE.search(os.path.basename(path))
+    if not match:
+        return None
+    try:
+        return pd.Timestamp(
+            year=int(match.group(1)), month=int(match.group(2)), day=int(match.group(3)), tz="UTC"
+        )
+    except ValueError:
+        return None
+
+
+def load_telemetry(telemetry_dir: str, now: pd.Timestamp | None = None) -> pd.DataFrame:
+    """Load and concatenate the in-window CSV files under ``telemetry_dir``.
+
+    Two things this does beyond concatenating:
+
+    **Bounded read.** The harvester commits one CSV per source per night,
+    forever, and every row older than RECENCY_WINDOW_DAYS is discarded later
+    anyway. A file whose NAME dates it before the window (plus
+    TELEMETRY_FILENAME_GRACE_DAYS) is therefore never opened. A file with no
+    date in its name is always read -- an operator who hand-drops an export
+    must not have it silently ignored. Note this bounds READ time and memory,
+    not repository size: nothing prunes old CSVs, so `telemetry/` still grows
+    without limit (spec R19). Pruning needs a retention decision nobody has
+    made, and deleting committed telemetry is not reversible.
+
+    **De-duplication.** Rows are de-duplicated on DEDUPE_KEY, keeping the
+    first occurrence, so re-running the harvester or harvesting two
+    overlapping windows cannot inflate turns_per_run.
+
+    KNOWN LIMITATION (spec N13): the gateway scopes its `turnCounters` to a
+    single harvest batch, so a conversation that crosses the cron boundary
+    restarts at ``turn_index: 0``. That produces duplicate
+    ``(run_id, turn_index)`` pairs with DIFFERENT timestamps, which this key
+    deliberately keeps -- they are not detectably duplicates from here, and
+    dropping them would discard real turns. Fixing it belongs in the
+    gateway's normalizer, which needs a run-scoped counter.
+    """
+    now = now if now is not None else pd.Timestamp.now(tz="UTC")
+    file_cutoff = now - pd.Timedelta(days=RECENCY_WINDOW_DAYS + TELEMETRY_FILENAME_GRACE_DAYS)
+
+    paths = []
+    for path in sorted(glob.glob(os.path.join(telemetry_dir, "*.csv"))):
+        dated = _filename_date(path)
+        if dated is not None and dated < file_cutoff:
+            continue
+        paths.append(path)
+
     if not paths:
         return pd.DataFrame(columns=REQUIRED_COLUMNS)
 
@@ -136,6 +198,9 @@ def load_telemetry(telemetry_dir: str) -> pd.DataFrame:
         raise ValueError(f"Telemetry CSVs are missing required columns: {sorted(missing)}")
 
     df["timestamp"] = pd.to_datetime(df["timestamp"], utc=True)
+    # keep="first": the earliest file in sorted order wins, so the result does
+    # not depend on how many times a batch was re-committed.
+    df = df.drop_duplicates(subset=list(DEDUPE_KEY), keep="first").reset_index(drop=True)
     return df
 
 
@@ -718,7 +783,7 @@ def run_refit(
     now = now if now is not None else pd.Timestamp.now(tz="UTC")
     archetype_map = load_archetype_map(archetype_map_path)
 
-    df = load_telemetry(telemetry_dir)
+    df = load_telemetry(telemetry_dir, now=now)
     run_features = derive_run_features(df)
 
     window_cutoff = now - pd.Timedelta(days=RECENCY_WINDOW_DAYS)
