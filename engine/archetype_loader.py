@@ -16,6 +16,7 @@ callers can merge it directly into a task dict.
 
 from __future__ import annotations
 
+import warnings
 from pathlib import Path
 from typing import Any, Mapping
 
@@ -48,7 +49,7 @@ def load_archetype_file(path: str | Path) -> Mapping[str, Any]:
     return data
 
 
-def load_archetype_task_fields(path: str | Path) -> dict[str, Any]:
+def load_archetype_task_fields(path: str | Path, *, strict: bool = False) -> dict[str, Any]:
     """Return the ``fitted`` distribution specs from an archetype YAML file.
 
     The returned dict's keys (``turns_per_run``, ``first_turn_input``, etc.)
@@ -56,19 +57,34 @@ def load_archetype_task_fields(path: str | Path) -> dict[str, Any]:
     already a ``{"dist": ..., ...}`` spec that ``_resolve_spec``/
     ``build_sampler`` in engine/simulate.py and engine/distributions.py
     understand natively -- no further translation is required.
+
+    A fitted key outside ``_KNOWN_TASK_FIELDS`` is SKIPPED with a warning
+    rather than raising. The calibration writer carries forward previously
+    fitted keys that no longer have a fitter, so an archetype can legitimately
+    hold a feature the engine has no field for; raising there would mean the
+    moment an archetype accumulates enough history to carry something forward,
+    it can no longer be loaded into an estimate at all (spec R10/N11). The key
+    is dropped, not guessed at, and the warning names it so the gap is visible.
+
+    ``strict=True`` restores the old raise, for callers that are validating an
+    archetype file rather than trying to run an estimate from it.
     """
     data = load_archetype_file(path)
     fitted = data["fitted"]
     if not isinstance(fitted, Mapping):
         raise ValueError(f"Archetype file {path!r} has a non-mapping 'fitted' section")
 
-    unknown = set(fitted) - _KNOWN_TASK_FIELDS
+    unknown = sorted(set(fitted) - _KNOWN_TASK_FIELDS)
     if unknown:
-        raise ValueError(
-            f"Archetype file {path!r} has fitted fields unknown to simulate.py: {sorted(unknown)}"
+        message = (
+            f"Archetype file {str(path)!r} has fitted fields unknown to simulate.py: "
+            f"{unknown}"
         )
+        if strict:
+            raise ValueError(message)
+        warnings.warn(f"{message}; skipping them", stacklevel=2)
 
-    return dict(fitted)
+    return {name: spec for name, spec in fitted.items() if name in _KNOWN_TASK_FIELDS}
 
 
 def build_task_from_archetype(

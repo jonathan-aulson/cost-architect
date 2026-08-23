@@ -9,6 +9,8 @@ an end-to-end path from a real seeded archetype file through simulate().
 
 from pathlib import Path
 
+import pytest
+
 from engine.archetype_loader import build_task_from_archetype, load_archetype_task_fields
 from engine.simulate import simulate
 
@@ -101,3 +103,60 @@ def test_volume_reaches_the_engine():
         return result["rollup"]["by_model"]["m"]["percentiles"]["input_uncached"]["p50"]
 
     assert p50_for(10) > p50_for(1) * 5
+
+
+def _write_archetype_with_extra_fitted_key(tmp_path, extra_key):
+    """An archetype whose `fitted` section carries a key simulate.py has no
+    field for -- exactly what refit's merge-and-carry-forward writer produces
+    when a previously fitted feature loses its fitter (spec R10/N11)."""
+    path = tmp_path / "carried_forward.yaml"
+    path.write_text(
+        "archetype: carried_forward\n"
+        "provenance: calibrated\n"
+        "fitted:\n"
+        "  turns_per_run:\n"
+        "    dist: negbinom\n"
+        "    r: 4\n"
+        "    p: 0.4\n"
+        "  output_per_turn:\n"
+        "    dist: lognormal\n"
+        "    mu: 6.9\n"
+        "    sigma: 0.6\n"
+        f"  {extra_key}:\n"
+        "    dist: lognormal\n"
+        "    mu: 1.0\n"
+        "    sigma: 0.2\n",
+        encoding="utf-8",
+    )
+    return path
+
+
+def test_carried_forward_fitted_key_loads_and_is_skipped_with_a_warning(tmp_path):
+    path = _write_archetype_with_extra_fitted_key(tmp_path, "zero_output_turns")
+
+    with pytest.warns(UserWarning, match="zero_output_turns"):
+        fields = load_archetype_task_fields(path)
+
+    assert "zero_output_turns" not in fields
+    assert set(fields) == {"turns_per_run", "output_per_turn"}
+
+
+def test_strict_still_raises_on_an_unknown_fitted_key(tmp_path):
+    path = _write_archetype_with_extra_fitted_key(tmp_path, "zero_output_turns")
+
+    with pytest.raises(ValueError, match="zero_output_turns"):
+        load_archetype_task_fields(path, strict=True)
+
+
+def test_a_carried_forward_archetype_still_reaches_the_engine(tmp_path):
+    """The point of the skip: an archetype that has earned a carried-forward
+    key must still produce a runnable estimate, not crash the loader."""
+    path = _write_archetype_with_extra_fitted_key(tmp_path, "zero_output_turns")
+
+    with pytest.warns(UserWarning):
+        task = build_task_from_archetype(path, "t1", "m", volume={"runs_per_day": 3})
+
+    assert "zero_output_turns" not in task
+    result = simulate(_graph(task), {}, _profiles(), trials=200, seed=5)
+    p50 = result["rollup"]["by_model"]["m"]["percentiles"]["output"]["p50"]
+    assert p50 > 0
