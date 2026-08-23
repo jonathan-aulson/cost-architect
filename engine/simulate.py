@@ -80,6 +80,11 @@ try:  # pragma: no cover - import shim for running as a standalone script
 except ImportError:  # pragma: no cover
     from distributions import build_sampler
 
+try:  # pragma: no cover - import shim for running as a standalone script
+    from .aggregate import aggregate_independent_runs
+except ImportError:  # pragma: no cover
+    from aggregate import aggregate_independent_runs
+
 
 TOKEN_CLASSES = (
     "input_uncached",
@@ -430,7 +435,11 @@ def _run_graph(
                 )
                 run_result = _simulate_task_runs(task, model_profile, archetypes, trials, rng, fixed_factors)
 
-                task_totals = {cls: run_result[cls] * task_mult for cls in TOKEN_CLASSES}
+                # A period total is the SUM of task_mult independent runs, not
+                # one run scaled by task_mult -- see engine/aggregate.py.
+                task_totals = aggregate_independent_runs(
+                    run_result, task_mult, rng, TOKEN_CLASSES
+                )
                 # TOKEN_CLASSES are now non-overlapping (output vs.
                 # output_reasoning), so a plain sum is the true grand total.
                 grand_total += sum(task_totals.values())
