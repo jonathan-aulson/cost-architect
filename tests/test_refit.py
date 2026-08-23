@@ -833,19 +833,36 @@ def test_observable_reasoning_multiplier_is_still_fitted(tmp_path):
     assert fitted_mean == pytest.approx(1.45, rel=0.15)
 
 
-def test_carried_forward_feature_is_never_drift_tested(tmp_path):
-    """Spec R13. Every archetype fitted from the primary production feed
-    reports retry_rate == 0 for every run. KS-testing that flat sample against
-    a distribution fitted from the same flat sample returns D=1.0, p=0.0, so
-    drift is flagged on every single nightly run forever.
+def test_carried_forward_feature_is_excluded_from_the_drift_comparison():
+    """Spec R13. A feature that was not fitted this cycle must not be able to
+    flag drift: there is nothing for it to have drifted from.
 
-    Asserted as a PAIR of calls on one fixed dataset (seed pinned, chosen so
-    retry_rate is the only feature that fires) rather than as a bare
-    `drift is False`: the one-sample KS test is anti-conservative in general,
-    which is a separate defect that B5 addresses.
+    Built as a frame where the named feature is the ONLY thing that differs
+    between the two windows, so the two calls differ in exactly one input.
+    (Under the two-sample test of B5, a flat feature no longer flags on its
+    own -- but naming it in `carried_forward` must still remove it from the
+    comparison, which is what this pins down.)
     """
+    now = pd.Timestamp("2026-01-01T00:00:00Z")
+    rng = np.random.default_rng(77)
+    n_older, n_recent = 45, 25
+
+    frame = _drift_frame(rng, n_older, n_recent, now)
+    # Make retry_rate, and only retry_rate, unmistakably different recently.
+    frame.loc[frame.index[n_older:], "retry_rate"] = rng.beta(17, 3, n_recent)
+
+    assert refit_module._check_drift(frame, frozenset(), now) is True
+    assert refit_module._check_drift(frame, frozenset({"retry_rate"}), now) is False
+
+
+def test_unobservable_feature_is_reported_as_carried_forward(tmp_path):
+    """The end-to-end path: a source that cannot mark retries produces a flat
+    retry_rate, which must be named in `carried_forward` and therefore never
+    drift-tested."""
     telemetry_dir = tmp_path / "telemetry"
+    archetypes_dir = tmp_path / "archetypes"
     telemetry_dir.mkdir()
+    archetypes_dir.mkdir()
     now = pd.Timestamp("2026-01-01T00:00:00Z")
     rng = np.random.default_rng(3)
 
@@ -855,16 +872,15 @@ def test_carried_forward_feature_is_never_drift_tested(tmp_path):
     )
     _write_runs_csv(
         telemetry_dir, "recent.csv", "flat_archetype", "model-x", rng, now,
-        count=20, days_ago=2, retries=False, reasoning=False,
+        count=25, days_ago=2, retries=False, reasoning=False,
     )
     run_features = derive_run_features(load_telemetry(str(telemetry_dir)))
-
     assert not _feature_is_observable("retry_rate", run_features)
-    # Every run reports retry_rate == 0, drawn from ONE stationary process --
-    # yet testing it flags drift.
-    assert refit_module._check_drift(run_features, frozenset(), now) is True
-    # Carrying it forward removes it from the comparison entirely.
-    assert refit_module._check_drift(run_features, frozenset({"retry_rate"}), now) is False
+    assert not _feature_is_observable("reasoning_multiplier", run_features)
+
+    record = run_refit(str(telemetry_dir), str(archetypes_dir), dry_run=False, now=now)["flat_archetype"]
+    assert record["provenance"] == "calibrated"
+    assert set(record["carried_forward"]) >= {"retry_rate", "reasoning_multiplier"}
 
 
 def test_calibrated_record_never_writes_a_degenerate_conditional_fit(tmp_path):
@@ -878,3 +894,76 @@ def test_calibrated_record_never_writes_a_degenerate_conditional_fit(tmp_path):
     for feature in refit_module.CONDITIONAL_FEATURES:
         spec = record["fitted"][feature]
         assert spec == DEFAULT_SEED_FITTED[feature], f"{feature} was fitted from a data gap: {spec}"
+
+
+# --- B5: the drift test's false-positive rate -----------------------------
+#
+# Spec N8. `_check_drift` ran a ONE-SAMPLE KS test against a CDF fitted from
+# the comparison data. That is anti-conservative: the fitted distribution is
+# not independent of the sample being tested, so the p-values are not uniform
+# under the null and no multiplicity correction can rescue them.
+# Benjamini-Hochberg measured 0.40 against a nominal 0.05.
+
+
+def _drift_frame(rng, n_older, n_recent, now, shift_sigmas=0.0):
+    """A run-features frame drawn from ONE stationary process, optionally
+    with the recent window shifted by `shift_sigmas` standard deviations."""
+
+    def draw(n, shift):
+        return {
+            "turns_per_run": rng.negative_binomial(20, 0.5, n).astype(float) + 5.0,
+            "first_turn_input": rng.lognormal(8.5 + shift * 0.4, 0.4, n),
+            "output_per_turn": rng.lognormal(6.0, 0.3, n),
+            "cache_hit_rate": rng.beta(5, 3, n),
+            "retry_rate": rng.beta(3, 17, n),
+            "tool_result_size": rng.lognormal(6.5, 0.35, n),
+            "reasoning_multiplier": 1.0 + 2.0 * rng.beta(2, 5, n),
+        }
+
+    older = draw(n_older, 0.0)
+    recent = draw(n_recent, shift_sigmas)
+    frame = pd.DataFrame({k: np.concatenate([older[k], recent[k]]) for k in older})
+    frame["timestamp"] = [now - pd.Timedelta(days=70)] * n_older + [now - pd.Timedelta(days=2)] * n_recent
+    return frame
+
+
+def test_drift_false_positive_rate_is_near_nominal():
+    """40 datasets, every one drawn from a single stationary process. A single
+    `assert drift is False` is flaky by construction, so this asserts a RATE."""
+    now = pd.Timestamp("2026-01-01T00:00:00Z")
+    flags = 0
+    for seed in range(40):
+        frame = _drift_frame(np.random.default_rng(1000 + seed), 45, 25, now)
+        if refit_module._check_drift(frame, frozenset(), now):
+            flags += 1
+
+    rate = flags / 40
+    assert rate < 0.15, f"drift false-positive rate {rate:.3f} on stationary data (nominal 0.05)"
+
+
+def test_drift_still_detects_a_two_sigma_shift():
+    now = pd.Timestamp("2026-01-01T00:00:00Z")
+    detected = 0
+    seeds = range(2000, 2012)
+    for seed in seeds:
+        frame = _drift_frame(np.random.default_rng(seed), 45, 25, now, shift_sigmas=2.0)
+        if refit_module._check_drift(frame, frozenset(), now):
+            detected += 1
+
+    power = detected / len(list(seeds))
+    assert power >= 0.9, f"only {power:.2f} power against a 2-sigma shift"
+
+
+def test_drift_needs_enough_samples_on_both_sides():
+    now = pd.Timestamp("2026-01-01T00:00:00Z")
+    assert refit_module.DRIFT_MIN_SAMPLE_PER_SIDE == 20
+
+    # A big shift that would certainly be detected at full sample size.
+    too_few_recent = _drift_frame(np.random.default_rng(7), 45, 8, now, shift_sigmas=4.0)
+    assert refit_module._check_drift(too_few_recent, frozenset(), now) is False
+
+    too_few_older = _drift_frame(np.random.default_rng(8), 8, 45, now, shift_sigmas=4.0)
+    assert refit_module._check_drift(too_few_older, frozenset(), now) is False
+
+    enough = _drift_frame(np.random.default_rng(9), 45, 25, now, shift_sigmas=4.0)
+    assert refit_module._check_drift(enough, frozenset(), now) is True
