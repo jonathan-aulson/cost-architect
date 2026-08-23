@@ -1,0 +1,29 @@
+{
+  "_note": "Recorded shape of an Azure AI Foundry model-catalog export, hand-written because no Foundry credential exists yet (spec D-F). The field names below are the sync script's best guess and are UNVERIFIED against a live export -- confirm them before trusting a real sync.",
+  "value": [
+    {
+      "id": "/subscriptions/REDACTED/providers/Microsoft.MachineLearningServices/catalog/models/claude-sonnet-4-6",
+      "name": "claude-sonnet-4-6",
+      "displayName": "Claude Sonnet 4.6",
+      "publisher": "Anthropic",
+      "maxInputTokens": 1000000
+    },
+    {
+      "name": "gpt-4o",
+      "displayName": "GPT-4o",
+      "publisher": "OpenAI",
+      "maxInputTokens": 128000
+    },
+    {
+      "name": "Llama-3.3-70B-Instruct",
+      "displayName": "Llama 3.3 70B Instruct",
+      "publisher": "Meta",
+      "maxInputTokens": 128000
+    },
+    {
+      "name": "mistral-large-2411",
+      "displayName": "Mistral Large (2411)",
+      "publisher": "Mistral AI"
+    }
+  ]
+}
