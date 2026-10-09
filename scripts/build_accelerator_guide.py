@@ -4,11 +4,14 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from docx import Document
-from docx.enum.text import WD_ALIGN_PARAGRAPH
-from docx.oxml import OxmlElement
-from docx.oxml.ns import qn
-from docx.shared import Pt, RGBColor
+try:  # only needed to build the .docx; the packet builder imports just the text constants
+    from docx import Document
+    from docx.enum.text import WD_ALIGN_PARAGRAPH
+    from docx.oxml import OxmlElement
+    from docx.oxml.ns import qn
+    from docx.shared import Pt, RGBColor
+except ImportError:
+    Document = None
 
 OUT = Path(__file__).resolve().parents[1] / "Cost_Architect_Accelerator_Setup.docx"
 
