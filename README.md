@@ -106,6 +106,11 @@ harvest calibrates nothing.
   do not exist yet, so every archetype in `archetypes/` is `provenance:
   seeded` — hand-authored priors, not fits. The loop is correct and ready;
   it has not been run against live data.
+- **Work context is now a first-class sidecar.** `telemetry/context.py`
+  normalizes turn-level context rows that record the active workspace, work
+  item, expected Copilot account and observed Copilot account. That gives us
+  the attribution layer needed to flag account mismatches without ever
+  corrupting the token CSV that refit consumes.
 - **The harvester's KQL query has never matched a live row.** It reads the
   `[TRACE_META]` marker from `gen_ai.output.messages` — the model's *reply* —
   while the marker is embedded in what the caller *sends*. Confirm the field
@@ -114,9 +119,10 @@ harvest calibrates nothing.
   `engine/cli.py`.** `engine/cli.py` is a local process with no network
   surface, and the persona has no way to invoke it. The hosted half (form →
   personas → transcript) and the local half (archetypes → engine → report)
-  are two disconnected systems today. Closing that gap is an unresolved
-  design question, not a configuration step — supplying credentials does not
-  close it.
+  are two disconnected systems today. The new work-context sidecar solves
+  attribution and account-mismatch tracking, but it does not in itself close
+  this simulation gap. Closing it is an unresolved design question, not a
+  configuration step — supplying credentials does not close it.
 
 ## Deploying the gateway
 

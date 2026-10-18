@@ -35,6 +35,39 @@ and run them through `telemetry/normalize.py`, which fills in any column a
 vendor doesn't track with a null and writes a ready-to-use CSV directly into
 this folder.
 
+## Work context and account attribution
+
+Token telemetry by itself tells you **how many tokens** were used, but not
+which story or which Copilot account the developer intended to use. To keep
+those concerns separate, the recommended architecture writes a second
+sidecar file for **work context**:
+
+| column | meaning |
+|---|---|
+| `run_id` | The same run/session id used by the token CSV. |
+| `turn_index` | The same 0-based turn/call index used by the token CSV. |
+| `workspace_uri` | The VS Code workspace or folder that was active. |
+| `project_id` | The project/workstream slug (for example `vna-texas`). |
+| `work_item_id` | The issue/story/task identifier. |
+| `expected_account` | The GitHub account the workspace expects Copilot to use. |
+| `observed_account` | The Copilot account actually observed in telemetry, when available. |
+| `account_policy` | `match`, `mismatch`, or `unknown`. |
+
+A local VS Code extension or a small MCP helper can write this JSONL stream
+whenever a developer starts a run, switches work items, or changes Copilot
+accounts. Normalize it with:
+
+```sh
+python telemetry/context.py \
+  --input /path/to/work_context.jsonl \
+  --output telemetry/work_context_$(date +%Y%m%d).csv
+```
+
+Then join it back to token telemetry by `run_id` + `turn_index` for
+analysis. The token CSV stays the source of truth for refit; the context
+sidecar is the attribution layer that explains *which work* and *which
+account* the tokens belong to.
+
 ## 1. Claude Code
 
 Claude Code (and any direct use of the Anthropic Messages API) can log each
